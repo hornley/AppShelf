@@ -1,0 +1,528 @@
+import XCTest
+@testable import AppShelf
+
+final class ProjectLibraryStoreTests: XCTestCase {
+    func testProjectPackageValidationAcceptsOnlyMarkedXcodePackageDirectories() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let project = directory.appendingPathComponent("Sample.xcodeproj", isDirectory: true)
+        try FileManager.default.createDirectory(at: project, withIntermediateDirectories: true)
+        try Data().write(to: project.appendingPathComponent("project.pbxproj"))
+
+        let workspace = directory.appendingPathComponent("Sample.xcworkspace", isDirectory: true)
+        try FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true)
+        try Data().write(to: workspace.appendingPathComponent("contents.xcworkspacedata"))
+
+        let arbitraryDirectory = directory.appendingPathComponent("Other.xcodeproj", isDirectory: true)
+        try FileManager.default.createDirectory(at: arbitraryDirectory, withIntermediateDirectories: true)
+        let directoryMarker = directory.appendingPathComponent("DirectoryMarker.xcodeproj", isDirectory: true)
+        try FileManager.default.createDirectory(at: directoryMarker.appendingPathComponent("project.pbxproj"), withIntermediateDirectories: true)
+        let arbitraryFile = directory.appendingPathComponent("Other.xcworkspace")
+        try Data().write(to: arbitraryFile)
+
+        XCTAssertTrue(ProjectBookmarkAccess.isValidProjectPackage(project))
+        XCTAssertTrue(ProjectBookmarkAccess.isValidProjectPackage(workspace))
+        XCTAssertFalse(ProjectBookmarkAccess.isValidProjectPackage(arbitraryDirectory))
+        XCTAssertFalse(ProjectBookmarkAccess.isValidProjectPackage(directoryMarker))
+        XCTAssertFalse(ProjectBookmarkAccess.isValidProjectPackage(arbitraryFile))
+        XCTAssertFalse(ProjectBookmarkAccess.isValidProjectPackage(directory))
+    }
+
+    func testRoundTripsLibraryAcrossStoreInstances() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appendingPathComponent("library.json")
+        let store = ProjectLibraryStore(fileURL: file)
+        let entry = TrustedProject(name: "A", kind: .xcodeProject,
+                                   bookmark: ProjectBookmark(data: Data([1]), displayPath: "/tmp/A.xcodeproj", isStale: false),
+                                   buildSettings: ProjectBuildSettings(scheme: "A", configuration: "Debug", developmentTeam: nil),
+                                   trustedForBuildScripts: true)
+        let snapshot = LibrarySnapshot(projects: [entry])
+        try await store.save(snapshot)
+        let loaded = try await ProjectLibraryStore(fileURL: file).load()
+        XCTAssertEqual(loaded.projects.count, 1)
+        XCTAssertEqual(loaded.projects[0].name, entry.name)
+        XCTAssertEqual(loaded.projects[0].bookmark.displayPath, entry.bookmark.displayPath)
+        XCTAssertEqual(loaded.projects[0].bookmark.data, entry.bookmark.data)
+        XCTAssertEqual(loaded.projects[0].buildSettings.scheme, entry.buildSettings.scheme)
+        XCTAssertEqual(loaded.projects[0].trustedForBuildScripts, true)
+    }
+
+    func testMalformedAndUnsupportedFilesArePreserved() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appendingPathComponent("library.json")
+        let store = ProjectLibraryStore(fileURL: file)
+        let malformed = Data("{broken".utf8)
+        let future = try JSONSerialization.data(withJSONObject: ["schemaVersion": 999, "projects": [], "selectedDevice": NSNull(), "lastOperation": NSNull()])
+        for bytes in [malformed, future] {
+            try bytes.write(to: file)
+            do { _ = try await store.load(); XCTFail("Expected unreadable library") }
+            catch { XCTAssertEqual(try Data(contentsOf: file), bytes) }
+        }
+    }
+
+    func testFailedLibraryLoadBlocksWritesAndPreservesFile() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appendingPathComponent("library.json")
+        let original = Data("{broken".utf8)
+        try original.write(to: file)
+        let model = await MainActor.run {
+            ProjectLibraryViewModel(store: ProjectLibraryStore(fileURL: file), inspector: StaticProjectInspector())
+        }
+        await model.load()
+        await model.addProject(at: directory.appendingPathComponent("New.xcodeproj"))
+        XCTAssertTrue(try Data(contentsOf: file).elementsEqual(original))
+        let message = await MainActor.run { model.message }
+        XCTAssertTrue(message?.contains("blocked changes") == true)
+    }
+
+    func testProjectMutationPreservesConcurrentDeviceOperationAndProvenance() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let projectURL = directory.appendingPathComponent("Shared.xcodeproj", isDirectory: true)
+        try FileManager.default.createDirectory(at: projectURL, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let project = TrustedProject(name: "Shared", kind: .xcodeProject,
+                                     bookmark: try ProjectBookmarkAccess.bookmark(for: projectURL),
+                                     buildSettings: ProjectBuildSettings(scheme: "App", configuration: "Debug", developmentTeam: nil))
+        let file = directory.appendingPathComponent("library.json")
+        let store = ProjectLibraryStore(fileURL: file)
+        try await store.save(LibrarySnapshot(projects: [project]))
+        let model = await MainActor.run { ProjectLibraryViewModel(store: store, inspector: StaticProjectInspector()) }
+        await model.load()
+
+        var latest = try await store.load()
+        let device = DeviceSelection(id: "device-1", name: "Phone", platform: "iOS", pairingState: "paired", lastObservation: nil)
+        let provenance = InstallationProvenance(deviceID: device.id, bundleID: "com.example.app", artifactSHA256: "abc",
+                                                embeddedProfileExpiry: nil, installedAt: .now, lastObservedAt: .now)
+        latest.selectedDevice = device
+        latest.lastOperation = OperationResult(operationID: UUID(), stage: .completed, message: "Installed", completedAt: .now, failureLogPath: nil)
+        latest.projects[0].lastInstallation = provenance
+        try await store.save(latest)
+
+        var edited = project
+        edited.trustedForBuildScripts = true
+        await model.update(edited)
+        let persisted = try await store.load()
+        XCTAssertEqual(persisted.selectedDevice?.id, device.id)
+        XCTAssertEqual(persisted.lastOperation?.message, "Installed")
+        XCTAssertEqual(persisted.projects[0].lastInstallation?.artifactSHA256, "abc")
+        XCTAssertTrue(persisted.projects[0].trustedForBuildScripts)
+
+        let newDevice = DeviceSelection(id: "device-2", name: "Other Phone", platform: "iOS", pairingState: "paired", lastObservation: nil)
+        await model.setSelectedDevice(newDevice)
+        let afterDeviceChange = try await store.load()
+        XCTAssertEqual(afterDeviceChange.selectedDevice?.id, newDevice.id)
+        XCTAssertEqual(afterDeviceChange.lastOperation?.message, "Installed")
+        XCTAssertEqual(afterDeviceChange.projects[0].lastInstallation?.artifactSHA256, "abc")
+    }
+
+    func testConcurrentViewModelAndOperationMutationsBothPersist() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let projectURL = directory.appendingPathComponent("Concurrent.xcodeproj", isDirectory: true)
+        try FileManager.default.createDirectory(at: projectURL, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let project = TrustedProject(name: "Concurrent", kind: .xcodeProject,
+                                     bookmark: try ProjectBookmarkAccess.bookmark(for: projectURL),
+                                     buildSettings: ProjectBuildSettings(scheme: "App", configuration: "Debug", developmentTeam: nil))
+        let file = directory.appendingPathComponent("library.json")
+        try await ProjectLibraryStore(fileURL: file).save(LibrarySnapshot(projects: [project]))
+        let model = await MainActor.run {
+            ProjectLibraryViewModel(store: ProjectLibraryStore(fileURL: file), inspector: StaticProjectInspector())
+        }
+        await model.load()
+        var trustedProject = project
+        trustedProject.trustedForBuildScripts = true
+
+        let gate = ConcurrentMutationGate(participants: 2)
+        let operationStore = ProjectLibraryStore(fileURL: file)
+        let device = DeviceSelection(id: "paired-phone", name: "Phone", platform: "iOS", pairingState: "paired", lastObservation: nil)
+        async let projectChange: Void = {
+            await gate.arrive()
+            await model.update(trustedProject)
+        }()
+        async let operationChange: LibrarySnapshot = {
+            await gate.arrive()
+            return try await operationStore.update { snapshot in
+                snapshot.selectedDevice = device
+                snapshot.lastOperation = OperationResult(operationID: UUID(), stage: .completed,
+                                                         message: "Operation completed", completedAt: .now, failureLogPath: nil)
+            }
+        }()
+        _ = try await (projectChange, operationChange)
+
+        let persisted = try await ProjectLibraryStore(fileURL: file).load()
+        XCTAssertTrue(persisted.projects.first?.trustedForBuildScripts == true)
+        XCTAssertEqual(persisted.selectedDevice?.id, device.id)
+        XCTAssertEqual(persisted.lastOperation?.message, "Operation completed")
+    }
+
+
+    func testMultipleSchemesRequireChoiceAndTrustIsExplicitlySaved() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let projectURL = directory.appendingPathComponent("Multi.xcodeproj", isDirectory: true)
+        try FileManager.default.createDirectory(at: projectURL, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appendingPathComponent("library.json")
+        let model = await MainActor.run {
+            ProjectLibraryViewModel(store: ProjectLibraryStore(fileURL: file), inspector: StaticProjectInspector())
+        }
+        await model.load()
+        await model.addProject(at: projectURL)
+        let first = await MainActor.run { model.projects.first }
+        var project = try XCTUnwrap(first)
+        XCTAssertEqual(project.buildSettings.scheme, "")
+        XCTAssertFalse(project.trustedForBuildScripts)
+        project.trustedForBuildScripts = true
+        await model.update(project)
+        _ = await model.select(scheme: "App", configuration: "Debug", for: project)
+        let saved = try await ProjectLibraryStore(fileURL: file).load().projects[0]
+        XCTAssertEqual(saved.buildSettings.scheme, "App")
+        XCTAssertTrue(saved.trustedForBuildScripts)
+    }
+
+    func testLocateMovedProjectReplacesBookmarkAndRefreshesInspection() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let oldURL = directory.appendingPathComponent("Old.xcodeproj", isDirectory: true)
+        let movedURL = directory.appendingPathComponent("Moved Project.xcodeproj", isDirectory: true)
+        try FileManager.default.createDirectory(at: oldURL, withIntermediateDirectories: true)
+        let oldBookmark = try ProjectBookmarkAccess.bookmark(for: oldURL)
+        try FileManager.default.moveItem(at: oldURL, to: movedURL)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let project = TrustedProject(name: "Old", kind: .xcodeProject, bookmark: oldBookmark,
+                                     buildSettings: ProjectBuildSettings(scheme: "App", configuration: "Debug", developmentTeam: nil),
+                                     trustedForBuildScripts: true,
+                                     lastInstallation: InstallationProvenance(deviceID: "device", bundleID: "com.example.app",
+                                                                              artifactSHA256: "abc", embeddedProfileExpiry: nil,
+                                                                              installedAt: Date(timeIntervalSince1970: 1),
+                                                                              lastObservedAt: Date(timeIntervalSince1970: 2)))
+        let file = directory.appendingPathComponent("library.json")
+        try await ProjectLibraryStore(fileURL: file).save(LibrarySnapshot(projects: [project]))
+        let model = await MainActor.run {
+            ProjectLibraryViewModel(store: ProjectLibraryStore(fileURL: file), inspector: StaticProjectInspector())
+        }
+        await model.load()
+        let located = await model.locate(project, at: movedURL)
+        let refreshed = try XCTUnwrap(located)
+        XCTAssertEqual(refreshed.bookmark.displayPath, movedURL.path)
+        let cached = await MainActor.run { model.inspections[project.id] }
+        XCTAssertNotNil(cached)
+        let saved = try await ProjectLibraryStore(fileURL: file).load()
+        XCTAssertEqual(saved.projects[0].bookmark.displayPath, movedURL.path)
+        XCTAssertFalse(refreshed.trustedForBuildScripts)
+        XCTAssertNil(refreshed.lastInstallation)
+    }
+
+    func testLocateDifferentProjectClearsTrustAndInstallationProvenance() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let originalURL = directory.appendingPathComponent("Original.xcodeproj", isDirectory: true)
+        let unrelatedURL = directory.appendingPathComponent("Unrelated.xcodeproj", isDirectory: true)
+        try FileManager.default.createDirectory(at: originalURL, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: unrelatedURL, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let provenance = InstallationProvenance(deviceID: "device", bundleID: "com.example.app",
+                                                artifactSHA256: "abc", embeddedProfileExpiry: nil,
+                                                installedAt: Date(timeIntervalSince1970: 1),
+                                                lastObservedAt: Date(timeIntervalSince1970: 2))
+        let project = TrustedProject(name: "Original", kind: .xcodeProject,
+                                     bookmark: try ProjectBookmarkAccess.bookmark(for: originalURL),
+                                     buildSettings: ProjectBuildSettings(scheme: "App", configuration: "Debug", developmentTeam: nil),
+                                     trustedForBuildScripts: true, lastInstallation: provenance)
+        let file = directory.appendingPathComponent("library.json")
+        try await ProjectLibraryStore(fileURL: file).save(LibrarySnapshot(projects: [project]))
+        let model = await MainActor.run {
+            ProjectLibraryViewModel(store: ProjectLibraryStore(fileURL: file), inspector: StaticProjectInspector())
+        }
+        await model.load()
+
+        let result = await model.locate(project, at: unrelatedURL)
+        let located = try XCTUnwrap(result)
+
+        XCTAssertFalse(located.trustedForBuildScripts)
+        XCTAssertNil(located.lastInstallation)
+        let saved = try await ProjectLibraryStore(fileURL: file).load().projects[0]
+        XCTAssertFalse(saved.trustedForBuildScripts)
+        XCTAssertNil(saved.lastInstallation)
+        XCTAssertEqual(saved.bookmark.displayPath, unrelatedURL.path)
+    }
+
+    func testLocateReplacedProjectAtSamePathClearsTrustAndInstallationProvenance() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let projectURL = directory.appendingPathComponent("Replaced.xcodeproj", isDirectory: true)
+        try FileManager.default.createDirectory(at: projectURL, withIntermediateDirectories: true)
+        let oldBookmark = try ProjectBookmarkAccess.bookmark(for: projectURL)
+        try FileManager.default.removeItem(at: projectURL)
+        try FileManager.default.createDirectory(at: projectURL, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let provenance = InstallationProvenance(deviceID: "device", bundleID: "com.example.app",
+                                                artifactSHA256: "abc", embeddedProfileExpiry: nil,
+                                                installedAt: Date(timeIntervalSince1970: 1),
+                                                lastObservedAt: Date(timeIntervalSince1970: 2))
+        let project = TrustedProject(name: "Replaced", kind: .xcodeProject, bookmark: oldBookmark,
+                                     buildSettings: ProjectBuildSettings(scheme: "App", configuration: "Debug", developmentTeam: nil),
+                                     trustedForBuildScripts: true, lastInstallation: provenance)
+        let file = directory.appendingPathComponent("library.json")
+        try await ProjectLibraryStore(fileURL: file).save(LibrarySnapshot(projects: [project]))
+        let model = await MainActor.run {
+            ProjectLibraryViewModel(store: ProjectLibraryStore(fileURL: file), inspector: StaticProjectInspector())
+        }
+        await model.load()
+
+        let result = await model.locate(project, at: projectURL)
+        let located = try XCTUnwrap(result)
+
+        XCTAssertFalse(located.trustedForBuildScripts)
+        XCTAssertNil(located.lastInstallation)
+        let saved = try await ProjectLibraryStore(fileURL: file).load().projects[0]
+        XCTAssertFalse(saved.trustedForBuildScripts)
+        XCTAssertNil(saved.lastInstallation)
+    }
+
+    func testLocateSupersedesDelayedSelectionAndReconcilesNewProjectSettings() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let oldURL = directory.appendingPathComponent("Old.xcodeproj", isDirectory: true)
+        let newURL = directory.appendingPathComponent("New.xcworkspace", isDirectory: true)
+        try FileManager.default.createDirectory(at: oldURL, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: newURL, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let project = TrustedProject(name: "Old", kind: .xcodeProject,
+                                     bookmark: try ProjectBookmarkAccess.bookmark(for: oldURL),
+                                     buildSettings: ProjectBuildSettings(scheme: "OldApp", configuration: "Debug", developmentTeam: nil))
+        let file = directory.appendingPathComponent("library.json")
+        try await ProjectLibraryStore(fileURL: file).save(LibrarySnapshot(projects: [project]))
+        let inspector = DelayedLocateInspector()
+        let model = await MainActor.run {
+            ProjectLibraryViewModel(store: ProjectLibraryStore(fileURL: file), inspector: inspector)
+        }
+        await model.load()
+        let oldSelection = Task { await model.select(scheme: "OldApp", configuration: "Debug", for: project) }
+        await inspector.waitForOldTeamRequest()
+
+        let located = await model.locate(project, at: newURL)
+        XCTAssertEqual(located?.buildSettings.scheme, "NewApp")
+        XCTAssertEqual(located?.buildSettings.configuration, "Release")
+        XCTAssertEqual(located?.buildSettings.developmentTeam, "NEWTEAM")
+        await inspector.releaseOldTeamRequest()
+        _ = await oldSelection.value
+
+        let saved = try await ProjectLibraryStore(fileURL: file).load().projects[0]
+        XCTAssertEqual(saved.kind, .xcodeWorkspace)
+        XCTAssertEqual(saved.bookmark.displayPath, newURL.path)
+        XCTAssertEqual(saved.buildSettings.scheme, "NewApp")
+        XCTAssertEqual(saved.buildSettings.configuration, "Release")
+        XCTAssertEqual(saved.buildSettings.developmentTeam, "NEWTEAM")
+    }
+
+    func testMarkedStaleBookmarkIsRenewedAndSavedOnInspection() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let projectURL = directory.appendingPathComponent("Stale.xcodeproj", isDirectory: true)
+        try FileManager.default.createDirectory(at: projectURL, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        var bookmark = try ProjectBookmarkAccess.bookmark(for: projectURL)
+        bookmark.isStale = true
+        let project = TrustedProject(name: "Stale", kind: .xcodeProject, bookmark: bookmark,
+                                     buildSettings: ProjectBuildSettings(scheme: "App", configuration: "Debug", developmentTeam: nil))
+        let file = directory.appendingPathComponent("library.json")
+        try await ProjectLibraryStore(fileURL: file).save(LibrarySnapshot(projects: [project]))
+        let model = await MainActor.run {
+            ProjectLibraryViewModel(store: ProjectLibraryStore(fileURL: file), inspector: StaticProjectInspector())
+        }
+        await model.load()
+        _ = await model.inspection(for: project)
+        let saved = try await ProjectLibraryStore(fileURL: file).load().projects[0]
+        XCTAssertFalse(saved.bookmark.isStale)
+        XCTAssertEqual(URL(fileURLWithPath: saved.bookmark.displayPath).resolvingSymlinksInPath().path,
+                       projectURL.resolvingSymlinksInPath().path)
+    }
+
+    func testDelayedTeamLookupCannotRevertTrustOrNewerSelection() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let projectURL = directory.appendingPathComponent("Race.xcodeproj", isDirectory: true)
+        try FileManager.default.createDirectory(at: projectURL, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let project = TrustedProject(name: "Race", kind: .xcodeProject,
+                                     bookmark: try ProjectBookmarkAccess.bookmark(for: projectURL),
+                                     buildSettings: ProjectBuildSettings(scheme: "App", configuration: "Debug", developmentTeam: nil))
+        let file = directory.appendingPathComponent("library.json")
+        try await ProjectLibraryStore(fileURL: file).save(LibrarySnapshot(projects: [project]))
+        let inspector = DelayedTeamInspector()
+        let model = await MainActor.run {
+            ProjectLibraryViewModel(store: ProjectLibraryStore(fileURL: file), inspector: inspector)
+        }
+        await model.load()
+        let delayedSelection = Task { await model.select(scheme: "App", configuration: "Debug", for: project) }
+        await inspector.waitForDebugRequest()
+
+        let current = await MainActor.run { model.project(id: project.id) }
+        var trusted = try XCTUnwrap(current)
+        trusted.trustedForBuildScripts = true
+        await model.update(trusted)
+
+        let newest = await model.select(scheme: "App", configuration: "Release", for: trusted)
+        XCTAssertEqual(newest?.buildSettings.developmentTeam, "RELEASETEAM")
+        XCTAssertTrue(newest?.trustedForBuildScripts == true)
+        await inspector.releaseDebugRequest()
+        _ = await delayedSelection.value
+
+        let saved = try await ProjectLibraryStore(fileURL: file).load().projects[0]
+        XCTAssertEqual(saved.buildSettings.configuration, "Release")
+        XCTAssertEqual(saved.buildSettings.developmentTeam, "RELEASETEAM")
+        XCTAssertTrue(saved.trustedForBuildScripts)
+    }
+
+    func testSuccessfulDelayedTeamLookupPreservesTrustUpdate() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let projectURL = directory.appendingPathComponent("TrustRace.xcodeproj", isDirectory: true)
+        try FileManager.default.createDirectory(at: projectURL, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let project = TrustedProject(name: "TrustRace", kind: .xcodeProject,
+                                     bookmark: try ProjectBookmarkAccess.bookmark(for: projectURL),
+                                     buildSettings: ProjectBuildSettings(scheme: "App", configuration: "Debug", developmentTeam: nil))
+        let file = directory.appendingPathComponent("library.json")
+        try await ProjectLibraryStore(fileURL: file).save(LibrarySnapshot(projects: [project]))
+        let inspector = DelayedTeamInspector()
+        let model = await MainActor.run {
+            ProjectLibraryViewModel(store: ProjectLibraryStore(fileURL: file), inspector: inspector)
+        }
+        await model.load()
+        let selection = Task { await model.select(scheme: "App", configuration: "Debug", for: project) }
+        await inspector.waitForDebugRequest()
+        let current = await MainActor.run { model.project(id: project.id) }
+        var trusted = try XCTUnwrap(current)
+        trusted.trustedForBuildScripts = true
+        await model.update(trusted)
+        await inspector.releaseDebugRequest()
+        let selected = await selection.value
+        XCTAssertEqual(selected?.buildSettings.developmentTeam, "DEBUGTEAM")
+        XCTAssertTrue(selected?.trustedForBuildScripts == true)
+        let saved = try await ProjectLibraryStore(fileURL: file).load().projects[0]
+        XCTAssertEqual(saved.buildSettings.configuration, "Debug")
+        XCTAssertEqual(saved.buildSettings.developmentTeam, "DEBUGTEAM")
+        XCTAssertTrue(saved.trustedForBuildScripts)
+    }
+
+    func testWriteFailureDoesNotReplaceExistingLibrary() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let blocker = directory.appendingPathComponent("not-a-directory")
+        try Data("keep".utf8).write(to: blocker)
+        let store = ProjectLibraryStore(fileURL: blocker.appendingPathComponent("library.json"))
+        do { try await store.save(LibrarySnapshot()); XCTFail("Expected write failure") }
+        catch { XCTAssertEqual(try Data(contentsOf: blocker), Data("keep".utf8)) }
+    }
+
+    func testFailedTransactionPreservesOriginalFileAndThrows() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let blocker = directory.appendingPathComponent("not-a-directory")
+        let original = Data("keep".utf8)
+        try original.write(to: blocker)
+        let store = ProjectLibraryStore(fileURL: blocker.appendingPathComponent("library.json"))
+        do {
+            _ = try await store.update { $0.selectedDevice = DeviceSelection(id: "new", name: "Phone", platform: "iOS", pairingState: "paired", lastObservation: nil) }
+            XCTFail("Expected transaction write failure")
+        } catch {
+            XCTAssertFalse(error.localizedDescription.isEmpty)
+            XCTAssertEqual(try Data(contentsOf: blocker), original)
+        }
+    }
+
+    func testBookmarkKeepsSourceInPlaceAndCanResolve() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let project = directory.appendingPathComponent("Example.xcodeproj", isDirectory: true)
+        try FileManager.default.createDirectory(at: project, withIntermediateDirectories: true)
+        let bookmark = try ProjectBookmarkAccess.bookmark(for: project)
+        XCTAssertEqual(try ProjectBookmarkAccess.resolve(bookmark).url.standardizedFileURL, project.standardizedFileURL)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: project.path))
+    }
+}
+
+private struct StaticProjectInspector: ProjectInspector {
+    func inspect(projectURL: URL, kind: ProjectKind) async throws -> ProjectInspection {
+        ProjectInspection(schemes: [SchemeInspection(scheme: "App", configurations: ["Debug"], developmentTeam: nil),
+                                     SchemeInspection(scheme: "Other", configurations: ["Debug"], developmentTeam: nil)])
+    }
+}
+
+private actor ConcurrentMutationGate {
+    private var remaining: Int
+    private var continuations: [CheckedContinuation<Void, Never>] = []
+
+    init(participants: Int) { remaining = participants }
+
+    func arrive() async {
+        remaining -= 1
+        guard remaining > 0 else {
+            continuations.forEach { $0.resume() }
+            continuations.removeAll()
+            return
+        }
+        await withCheckedContinuation { continuations.append($0) }
+    }
+}
+
+private actor DelayedTeamInspector: ProjectInspector, ProjectConfigurationTeamResolving {
+    private var debugContinuation: CheckedContinuation<Void, Never>?
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func inspect(projectURL: URL, kind: ProjectKind) async throws -> ProjectInspection {
+        ProjectInspection(schemes: [SchemeInspection(scheme: "App", configurations: ["Debug", "Release"], developmentTeam: nil)])
+    }
+
+    func developmentTeam(projectURL: URL, kind: ProjectKind, scheme: String, configuration: String) async throws -> String? {
+        guard configuration == "Debug" else { return "RELEASETEAM" }
+        await withCheckedContinuation { continuation in
+            debugContinuation = continuation
+            waiters.forEach { $0.resume() }
+            waiters.removeAll()
+        }
+        return "DEBUGTEAM"
+    }
+
+    func waitForDebugRequest() async {
+        if debugContinuation != nil { return }
+        await withCheckedContinuation { waiters.append($0) }
+    }
+
+    func releaseDebugRequest() { debugContinuation?.resume(); debugContinuation = nil }
+}
+
+private actor DelayedLocateInspector: ProjectInspector, ProjectConfigurationTeamResolving {
+    private var oldContinuation: CheckedContinuation<Void, Never>?
+    private var oldWaiters: [CheckedContinuation<Void, Never>] = []
+
+    func inspect(projectURL: URL, kind: ProjectKind) async throws -> ProjectInspection {
+        if kind == .xcodeWorkspace {
+            return ProjectInspection(schemes: [SchemeInspection(scheme: "NewApp", configurations: ["Release"], developmentTeam: nil)])
+        }
+        return ProjectInspection(schemes: [SchemeInspection(scheme: "OldApp", configurations: ["Debug"], developmentTeam: nil)])
+    }
+
+    func developmentTeam(projectURL: URL, kind: ProjectKind, scheme: String, configuration: String) async throws -> String? {
+        if scheme == "OldApp" {
+            await withCheckedContinuation { continuation in
+                oldContinuation = continuation
+                oldWaiters.forEach { $0.resume() }
+                oldWaiters.removeAll()
+            }
+            return "OLDTEAM"
+        }
+        return "NEWTEAM"
+    }
+
+    func waitForOldTeamRequest() async {
+        if oldContinuation != nil { return }
+        await withCheckedContinuation { oldWaiters.append($0) }
+    }
+
+    func releaseOldTeamRequest() { oldContinuation?.resume(); oldContinuation = nil }
+}
