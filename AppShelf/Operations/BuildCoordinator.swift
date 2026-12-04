@@ -1,5 +1,27 @@
 import Foundation
 
+struct InstalledAppRecovery: Sendable, Equatable {
+    var operationID: UUID
+    var deviceID: String
+    var apps: [InstalledApp]
+}
+
+enum InstalledAppRecoveryError: Error, Equatable {
+    case unavailable
+    case deviceChanged
+    case appMissingOrAmbiguous
+    case notConfirmed
+    case retryUnavailable
+}
+
+private struct RecoveryAttempt: Sendable {
+    var deviceID: String
+    var apps: [InstalledApp]
+    var retryAvailable = false
+    var retryUsed = false
+    var removalAttempted = false
+}
+
 struct XcodeAppBuilder: AppBuilding {
     var commandRunner: any CommandRunning
     var xcodebuildURL: URL = URL(fileURLWithPath: "/usr/bin/xcodebuild")
@@ -47,6 +69,8 @@ actor BuildCoordinator: BuildInstalling {
     private var activeOperation: UUID?
     private var activeBuild: Task<BuildOutput, Error>?
     private var cancelled = Set<UUID>()
+    private var recoveries: [UUID: RecoveryAttempt] = [:]
+    private var retryingRecovery = Set<UUID>()
 
     static func derivedDataDirectory(for project: TrustedProject,
                                      applicationSupportDirectory: URL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]) -> URL {
@@ -61,6 +85,7 @@ actor BuildCoordinator: BuildInstalling {
 
     func cancel(operationID: UUID) async {
         cancelled.insert(operationID)
+        recoveries.removeValue(forKey: operationID)
         if activeOperation == operationID { activeBuild?.cancel() }
     }
 
@@ -88,6 +113,11 @@ actor BuildCoordinator: BuildInstalling {
     }
 
     func run(_ request: BuildRequest, device: DeviceSelection,
+             progress: @escaping @Sendable (OperationStage, String) async -> Void) async throws -> OperationOutcome {
+        try await run(request, operationKind: .buildAndInstall, device: device, progress: progress)
+    }
+
+    func run(_ request: BuildRequest, operationKind: OperationKind, device: DeviceSelection,
              progress: @escaping @Sendable (OperationStage, String) async -> Void) async throws -> OperationOutcome {
         guard activeOperation == nil else { throw OperationError.deviceUnavailable }
         activeOperation = request.operationID
@@ -161,18 +191,162 @@ actor BuildCoordinator: BuildInstalling {
         } catch {
             let isCancelled = error is CancellationError || isCancelled(request.operationID)
             let finalStage: OperationStage = isCancelled ? .cancelled : .failed
+            if isCancelled { recoveries.removeValue(forKey: request.operationID) }
             let message = isCancelled ? "Operation cancelled; no later stage was started." : FailureLogStore.redact(error.localizedDescription)
-            let logOutput: CommandOutput?
-            if case OperationError.buildFailed(let detail) = error {
-                logOutput = CommandOutput(stdout: "", stderr: detail, terminationStatus: 1)
-            } else { logOutput = nil }
-            let log = try? logStore.save(operationID: request.operationID, stage: stage, message: message, commandOutput: logOutput)
+            let detail = (error as? OperationError)?.diagnostic
+            let logOutput = detail.map { CommandOutput(stdout: "", stderr: $0, terminationStatus: 1) }
+            let log: URL?
+            do { log = try logStore.save(operationID: request.operationID, stage: stage, message: message, commandOutput: logOutput) }
+            catch { log = nil }
             let result = OperationResult(operationID: request.operationID, stage: finalStage, message: message,
                                          completedAt: Date(), failureLogPath: log?.path)
-            do { try await library.update { $0.lastOperation = result } }
-            catch { await progress(finalStage, "\(message) Library update failed: \(error.localizedDescription)") }
+            var resultPersisted = false
+            do { try await library.update { $0.lastOperation = result }; resultPersisted = true }
+            catch { }
             await progress(finalStage, message)
+            if !isCancelled, log != nil, resultPersisted, !retryingRecovery.contains(request.operationID),
+               let operationError = error as? OperationError,
+               operationError.canStartInstalledAppRecovery(for: operationKind) {
+                if let inventoryRefreshFailure = await prepareRecovery(operationID: request.operationID, deviceID: device.id) {
+                    do {
+                        try await library.update { snapshot in
+                            guard snapshot.lastOperation?.operationID == request.operationID else { return }
+                            snapshot.lastOperation?.inventoryRefreshFailure = inventoryRefreshFailure
+                        }
+                    } catch { }
+                }
+            }
             throw error
+        }
+    }
+
+    func recovery(for operationID: UUID) -> InstalledAppRecovery? {
+        guard let recovery = recoveries[operationID] else { return nil }
+        return InstalledAppRecovery(operationID: operationID, deviceID: recovery.deviceID, apps: recovery.apps)
+    }
+
+    func retryIsAvailable(for operationID: UUID) -> Bool {
+        recoveries[operationID]?.retryAvailable == true
+    }
+
+    /// Called only after the user selected one app and explicitly confirmed its removal.
+    func confirmRemoval(operationID: UUID, currentDeviceID: String, bundleID: String,
+                        confirmed: Bool) async throws -> InstalledAppRecovery {
+        if isCancelled(operationID) {
+            recoveries.removeValue(forKey: operationID)
+            throw CancellationError()
+        }
+        guard confirmed else { throw InstalledAppRecoveryError.notConfirmed }
+        guard var attempt = recoveries[operationID], !attempt.retryUsed, !attempt.removalAttempted,
+              attempt.deviceID == currentDeviceID else {
+            throw InstalledAppRecoveryError.unavailable
+        }
+        let initialMatches = attempt.apps.filter { $0.bundleID == bundleID }
+        guard initialMatches.count == 1 else { throw InstalledAppRecoveryError.appMissingOrAmbiguous }
+        attempt.removalAttempted = true
+        recoveries[operationID] = attempt
+
+        // Revalidate device identity and inventory after confirmation, directly before removal.
+        let devices = try await deviceService.discoverPairedDevices()
+        if isCancelled(operationID) { recoveries.removeValue(forKey: operationID); throw CancellationError() }
+        guard let selected = devices.first(where: { $0.id == attempt.deviceID }),
+              selected.id == currentDeviceID, selected.pairingState == "paired",
+              selected.lastObservation?.connectionState == .connected,
+              selected.lastObservation?.isLocked == false else {
+            recoveries.removeValue(forKey: operationID)
+            throw InstalledAppRecoveryError.deviceChanged
+        }
+        let beforeRemoval: [DeviceApp]
+        do { beforeRemoval = try await deviceService.listApps(deviceID: attempt.deviceID) }
+        catch { throw OperationError.inventoryFailed(error.localizedDescription) }
+        if isCancelled(operationID) { recoveries.removeValue(forKey: operationID); throw CancellationError() }
+        let matches = beforeRemoval.filter { $0.bundleID == bundleID }
+        guard matches.count == 1 else { throw InstalledAppRecoveryError.appMissingOrAmbiguous }
+        do { try await library.recordInstalledApps(deviceID: attempt.deviceID, apps: beforeRemoval) }
+        catch { throw OperationError.persistenceFailed(error.localizedDescription) }
+        if isCancelled(operationID) { recoveries.removeValue(forKey: operationID); throw CancellationError() }
+
+        do { try await deviceService.removeApp(bundleID: bundleID, deviceID: attempt.deviceID) }
+        catch {
+            recoveries.removeValue(forKey: operationID)
+            try? await library.markInstalledAppsStale(deviceID: attempt.deviceID)
+            throw OperationError.removalFailed(error.localizedDescription)
+        }
+        if isCancelled(operationID) {
+            recoveries.removeValue(forKey: operationID)
+            try? await library.markInstalledAppsStale(deviceID: attempt.deviceID)
+            throw CancellationError()
+        }
+        attempt.retryAvailable = false
+        attempt.apps = beforeRemoval.map { InstalledApp(bundleID: $0.bundleID, displayName: $0.displayName,
+                                                        version: $0.version, metadata: $0.metadata) }
+        recoveries[operationID] = attempt
+
+        let afterRemoval: [DeviceApp]
+        do { afterRemoval = try await deviceService.listApps(deviceID: attempt.deviceID) }
+        catch {
+            recoveries.removeValue(forKey: operationID)
+            try? await library.markInstalledAppsStale(deviceID: attempt.deviceID)
+            throw OperationError.inventoryFailed(error.localizedDescription)
+        }
+        if isCancelled(operationID) {
+            recoveries.removeValue(forKey: operationID)
+            try? await library.markInstalledAppsStale(deviceID: attempt.deviceID)
+            throw CancellationError()
+        }
+        do { try await library.recordInstalledApps(deviceID: attempt.deviceID, apps: afterRemoval) }
+        catch {
+            recoveries.removeValue(forKey: operationID)
+            try? await library.markInstalledAppsStale(deviceID: attempt.deviceID)
+            throw OperationError.persistenceFailed(error.localizedDescription)
+        }
+        if isCancelled(operationID) {
+            recoveries.removeValue(forKey: operationID)
+            try? await library.markInstalledAppsStale(deviceID: attempt.deviceID)
+            throw CancellationError()
+        }
+        guard !afterRemoval.contains(where: { $0.bundleID == bundleID }) else {
+            recoveries.removeValue(forKey: operationID)
+            try? await library.markInstalledAppsStale(deviceID: attempt.deviceID)
+            throw InstalledAppRecoveryError.appMissingOrAmbiguous
+        }
+        attempt.apps = afterRemoval.map { InstalledApp(bundleID: $0.bundleID, displayName: $0.displayName,
+                                                        version: $0.version, metadata: $0.metadata) }
+        attempt.retryAvailable = true
+        recoveries[operationID] = attempt
+        return InstalledAppRecovery(operationID: operationID, deviceID: attempt.deviceID, apps: attempt.apps)
+    }
+
+    /// A separate explicit UI action consumes the one retry granted by confirmed removal.
+    func retryInstallation(_ request: BuildRequest, operationID: UUID, operationKind: OperationKind,
+                           device: DeviceSelection,
+                           progress: @escaping @Sendable (OperationStage, String) async -> Void) async throws -> OperationOutcome {
+        guard let attempt = recoveries[operationID], attempt.retryAvailable, !attempt.retryUsed,
+              request.operationID == operationID, device.id == attempt.deviceID else {
+            throw InstalledAppRecoveryError.retryUnavailable
+        }
+        recoveries.removeValue(forKey: operationID)
+        retryingRecovery.insert(operationID)
+        defer { retryingRecovery.remove(operationID) }
+        return try await run(request, operationKind: operationKind, device: device, progress: progress)
+    }
+
+    private func prepareRecovery(operationID: UUID, deviceID: String) async -> String? {
+        do {
+            try checkCancelled(operationID)
+            let apps = try await deviceService.listApps(deviceID: deviceID)
+            try checkCancelled(operationID)
+            try await library.recordInstalledApps(deviceID: deviceID, apps: apps)
+            try checkCancelled(operationID)
+            recoveries[operationID] = RecoveryAttempt(deviceID: deviceID,
+                apps: apps.map { InstalledApp(bundleID: $0.bundleID, displayName: $0.displayName,
+                                               version: $0.version, metadata: $0.metadata) })
+            return nil
+        } catch {
+            // A failed refresh preserves cached apps but invalidates their freshness.
+            recoveries.removeValue(forKey: operationID)
+            try? await library.markInstalledAppsStale(deviceID: deviceID)
+            return "Installed app inventory could not be refreshed. The saved snapshot is stale; removal and retry are unavailable."
         }
     }
 

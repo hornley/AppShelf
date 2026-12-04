@@ -2,6 +2,7 @@ import SwiftUI
 
 struct ProjectRowView: View {
     let project: TrustedProject
+    let projectModel: ProjectLibraryViewModel
     let device: DeviceSelection?
     let lastOperation: OperationResult?
     let appObservation: InstalledAppsObservation?
@@ -16,6 +17,7 @@ struct ProjectRowView: View {
     let onBuild: () -> Void
     let onRenew: () -> Void
     let onCancel: () -> Void
+    @State private var bundleIdentifier: String?
 
     private var isUnavailable: Bool {
         (try? ProjectBookmarkAccess.resolve(project.bookmark)) == nil
@@ -42,6 +44,13 @@ struct ProjectRowView: View {
             }
             HStack(spacing: 18) {
                 deviceSummary
+                Divider().frame(height: 28)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("INSTALLED STATUS").font(.caption2.weight(.semibold)).foregroundStyle(.tertiary)
+                    TimelineView(.periodic(from: .now, by: 10)) { timeline in
+                        Text(installedStatus(at: timeline.date)).font(.callout)
+                    }
+                }
                 Divider().frame(height: 28)
                 TimelineView(.periodic(from: .now, by: 30)) { timeline in
                     expirySummary(now: timeline.date)
@@ -79,6 +88,11 @@ struct ProjectRowView: View {
         }
         .padding(.vertical, 10)
         .accessibilityElement(children: .contain)
+        .task(id: bundleIdentityRequestID) {
+            let inspectedIdentifier = await projectModel.bundleIdentifier(for: project)
+            guard !Task.isCancelled else { return }
+            bundleIdentifier = inspectedIdentifier
+        }
     }
 
     @ViewBuilder private var deviceSummary: some View {
@@ -134,11 +148,23 @@ struct ProjectRowView: View {
     }
 
     private var provenanceState: ProvenanceState {
-        guard let appObservation else {
-            return ProvenancePolicy.state(record: project.lastInstallation, selectedDeviceID: device?.id,
-                                          observedDeviceID: nil, observationIsCurrent: false)
+        ProvenancePolicy.state(record: project.lastInstallation, selectedDeviceID: device?.id,
+                               observedDeviceID: appObservation?.deviceID,
+                               observationIsCurrent: appObservation?.refreshed(at: .now).isCurrent == true)
+    }
+
+    private var bundleIdentityRequestID: String {
+        "\(project.id.uuidString)|\(project.buildSettings.scheme)|\(project.buildSettings.configuration)|\(project.bookmark.displayPath)"
+    }
+
+    private func installedStatus(at now: Date) -> String {
+        switch appObservation?.status(for: bundleIdentifier, selectedDeviceID: device?.id, now: now) ?? .unknown {
+        case .installedObserved: return "Installed (observed)"
+        case .absentObserved: return "Not installed (observed)"
+        case .lastObservedInstalled: return "Last observed installed"
+        case .lastObservedAbsent: return "Last observed absent"
+        case .unknown: return "Installed status unknown"
         }
-        return appObservation.provenanceState(record: project.lastInstallation, selectedDeviceID: device?.id)
     }
 
     private var provenanceMessage: String {

@@ -37,7 +37,12 @@ private actor LibraryFileTransactions {
     static let shared = LibraryFileTransactions()
 
     func load(fileURL: URL) throws -> LibrarySnapshot {
-        try read(fileURL: fileURL)
+        var snapshot = try read(fileURL: fileURL)
+        if snapshot.schemaVersion == 1 {
+            snapshot.schemaVersion = LibrarySnapshot.currentSchemaVersion
+            try write(snapshot, fileURL: fileURL)
+        }
+        return snapshot
     }
 
     func save(_ snapshot: LibrarySnapshot, fileURL: URL) throws {
@@ -45,7 +50,7 @@ private actor LibraryFileTransactions {
     }
 
     func update(fileURL: URL, _ mutation: @Sendable (inout LibrarySnapshot) throws -> Void) throws -> LibrarySnapshot {
-        var snapshot = try read(fileURL: fileURL)
+        var snapshot = try load(fileURL: fileURL)
         guard snapshot.schemaVersion == LibrarySnapshot.currentSchemaVersion else {
             throw ProjectLibraryStoreError.unsupportedVersion(snapshot.schemaVersion)
         }
@@ -58,7 +63,7 @@ private actor LibraryFileTransactions {
         guard FileManager.default.fileExists(atPath: fileURL.path) else { return LibrarySnapshot() }
         do {
             let snapshot = try JSONDecoder.libraryDecoder.decode(LibrarySnapshot.self, from: Data(contentsOf: fileURL))
-            guard snapshot.schemaVersion == LibrarySnapshot.currentSchemaVersion else {
+            guard snapshot.schemaVersion == 1 || snapshot.schemaVersion == LibrarySnapshot.currentSchemaVersion else {
                 throw ProjectLibraryStoreError.unsupportedVersion(snapshot.schemaVersion)
             }
             return snapshot

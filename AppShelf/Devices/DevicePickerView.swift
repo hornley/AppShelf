@@ -41,10 +41,10 @@ struct DevicePickerView: View {
                     .foregroundStyle(.secondary)
             }
 
-            if let error = viewModel.refreshError {
-                Text("Refresh failed at \((viewModel.refreshErrorAt ?? .now).formatted(date: .abbreviated, time: .shortened)). Showing the last observed device state as stale. \(error)")
+            if let refreshErrorAt = viewModel.refreshErrorAt {
+                Text("Device refresh failed at \(refreshErrorAt.formatted(date: .abbreviated, time: .shortened)). Showing the last observed device state as stale.")
                     .foregroundStyle(.orange)
-                    .accessibilityLabel("Device refresh failed. Last observation is stale. \(error)")
+                    .accessibilityLabel("Device refresh failed. Last observation is stale.")
             }
         }
     }

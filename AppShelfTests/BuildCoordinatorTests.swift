@@ -4,14 +4,68 @@ import XCTest
 
 private actor MemoryLibrary: LibraryStore {
     var value: LibrarySnapshot
+    var failOperationResultSave = false
+    var inventoryUpdateGate: AsyncGate?
+    var inventorySaveCount = 0
     init(_ value: LibrarySnapshot) { self.value = value }
     func load() async throws -> LibrarySnapshot { value }
     func save(_ snapshot: LibrarySnapshot) async throws { value = snapshot }
     func update(_ mutation: @Sendable (inout LibrarySnapshot) throws -> Void) async throws -> LibrarySnapshot {
         var updated = value
         try mutation(&updated)
+        if updated.installedAppsByDeviceID != value.installedAppsByDeviceID,
+           let inventoryUpdateGate {
+            self.inventoryUpdateGate = nil
+            await inventoryUpdateGate.suspend()
+        }
+        if failOperationResultSave, updated.lastOperation?.stage == .failed { throw NSError(domain: "fixture", code: 20) }
         value = updated
         return updated
+    }
+    func recordInstalledApps(deviceID: String, apps: [DeviceApp], observedAt: Date = .now) async throws -> LibrarySnapshot {
+        inventorySaveCount += 1
+        return try await update { snapshot in
+            snapshot.installedAppsByDeviceID[deviceID] = InstalledAppsSnapshot(observedAt: observedAt,
+                apps: apps.map { InstalledApp(bundleID: $0.bundleID, displayName: $0.displayName,
+                                               version: $0.version, metadata: $0.metadata) })
+        }
+    }
+    func failResultSave() { failOperationResultSave = true }
+    func suspendNextInventorySave(on gate: AsyncGate) { inventoryUpdateGate = gate }
+}
+
+private actor AsyncGate {
+    private var enteredContinuation: CheckedContinuation<Bool, Never>?
+    private var releaseContinuation: CheckedContinuation<Void, Never>?
+    private var isEntered = false
+    private var isReleased = false
+    func suspend() async {
+        isEntered = true
+        enteredContinuation?.resume(returning: true)
+        enteredContinuation = nil
+        await withCheckedContinuation { continuation in
+            if isReleased { continuation.resume() } else { releaseContinuation = continuation }
+        }
+    }
+    func waitUntilEntered(timeout: Duration = .seconds(5)) async -> Bool {
+        if isEntered { return true }
+        return await withCheckedContinuation { continuation in
+            enteredContinuation = continuation
+            Task.detached {
+                try? await Task.sleep(for: timeout)
+                await self.expireEntryWait()
+            }
+        }
+    }
+    private func expireEntryWait() {
+        guard !isEntered else { return }
+        enteredContinuation?.resume(returning: false)
+        enteredContinuation = nil
+    }
+    func release() {
+        isReleased = true
+        releaseContinuation?.resume()
+        releaseContinuation = nil
     }
 }
 
@@ -22,29 +76,71 @@ private actor FakeDevices: DeviceService {
     var uninstallCalls = 0
     let failInstall: Bool
     let mismatchIdentity: Bool
+    var querySequence: [[DeviceApp]] = []
+    var queryIndex = 0
+    var queryFailures = Set<Int>()
+    var removalFailure = false
+    var events: [String] = []
+    var deviceIDs = [testDevice.id]
+    var discoverySequence: [[DeviceSelection]] = []
+    var discoveryIndex = 0
+    var discoveryGate: AsyncGate?
+    var queryGates: [Int: AsyncGate] = [:]
+    var firstQueryAssertion: (@Sendable () async -> Bool)?
+    var firstQueryAssertionPassed: Bool?
     init(failInstall: Bool = false, mismatchIdentity: Bool = false) { self.failInstall = failInstall; self.mismatchIdentity = mismatchIdentity }
-    func discoverPairedDevices() async throws -> [DeviceSelection] { [testDevice] }
-    func listApps(deviceID: String) async throws -> [DeviceApp] { apps }
+    func configure(queries: [[DeviceApp]], failing: Set<Int> = [], removeFails: Bool = false,
+                   deviceIDs: [String] = [testDevice.id]) {
+        querySequence = queries; queryFailures = failing; removalFailure = removeFails; self.deviceIDs = deviceIDs
+    }
+    func configureDiscoveries(_ values: [[DeviceSelection]]) { discoverySequence = values; discoveryIndex = 0 }
+    func suspendDiscovery(on gate: AsyncGate) { discoveryGate = gate }
+    func suspendQuery(_ index: Int, on gate: AsyncGate) { queryGates[index] = gate }
+    func assertOnFirstQuery(_ assertion: @escaping @Sendable () async -> Bool) { firstQueryAssertion = assertion }
+    func firstQueryPassedAssertion() -> Bool? { firstQueryAssertionPassed }
+    func discoverPairedDevices() async throws -> [DeviceSelection] {
+        events.append("discover")
+        discoveryIndex += 1
+        if let discoveryGate { await discoveryGate.suspend(); self.discoveryGate = nil }
+        if discoveryIndex <= discoverySequence.count { return discoverySequence[discoveryIndex - 1] }
+        return deviceIDs.map { DeviceSelection(id: $0, name: "Fixture iPhone", platform: "iOS", pairingState: "paired",
+            lastObservation: DeviceObservation(observedAt: Date(), connectionState: .connected, transport: "USB", isLocked: false)) }
+    }
+    func listApps(deviceID: String) async throws -> [DeviceApp] {
+        queryIndex += 1; events.append("query:\(deviceID):\(queryIndex)")
+        if queryIndex == 1, let firstQueryAssertion { firstQueryAssertionPassed = await firstQueryAssertion() }
+        if let gate = queryGates.removeValue(forKey: queryIndex) { await gate.suspend() }
+        if queryFailures.contains(queryIndex) { throw NSError(domain: "fixture", code: 2) }
+        if queryIndex <= querySequence.count { return querySequence[queryIndex - 1] }
+        return apps
+    }
     func install(appURL: URL, deviceID: String) async throws {
+        events.append("install:\(deviceID)")
         installs += 1
         if failInstall { throw NSError(domain: "fixture", code: 1, userInfo: [NSLocalizedDescriptionKey: "install failed"]) }
         apps = [DeviceApp(bundleID: mismatchIdentity ? "other.app" : "example.app", version: "1")]
     }
-    func launch(bundleID: String, deviceID: String) async throws { launches += 1 }
+    func launch(bundleID: String, deviceID: String) async throws { launches += 1; events.append("launch") }
+    func removeApp(bundleID: String, deviceID: String) async throws {
+        events.append("remove:\(deviceID):\(bundleID)")
+        if removalFailure { throw NSError(domain: "fixture", code: 3) }
+    }
     func counts() -> (Int, Int, Int) { (installs, launches, uninstallCalls) }
+    func recordedEvents() -> [String] { events }
 }
 
 private final class FakeBuilder: AppBuilding, @unchecked Sendable {
     let fail: Bool
     let hold: Bool
+    let failureDetail: String
     private let lock = NSLock()
     private var builds = 0
-    init(fail: Bool, hold: Bool) { self.fail = fail; self.hold = hold }
+    init(fail: Bool, hold: Bool, failureDetail: String = "fixture build failure") { self.fail = fail; self.hold = hold; self.failureDetail = failureDetail }
     var buildCount: Int { lock.withLock { builds } }
     func build(_ request: BuildRequest) async throws -> BuildOutput {
         lock.withLock { builds += 1 }
         if hold { try await Task.sleep(for: .seconds(30)) }
-        if fail { throw OperationError.buildFailed("fixture build failure") }
+        if fail { throw OperationError.buildFailed(failureDetail) }
         return BuildOutput(appURL: URL(fileURLWithPath: "/tmp/App with space.app"), stdout: "", stderr: "")
     }
 }
@@ -156,7 +252,279 @@ final class BuildCoordinatorTests: XCTestCase {
         XCTAssertEqual(counts.0, 0)
     }
 
-    private func setup(builder: FakeBuilder, previousExpiry: Date? = nil, failInstall: Bool = false, mismatchIdentity: Bool = false) throws
+    func testLimitFailurePersistsBeforeRefreshAndExposesOnlySuccessfulInventory() async throws {
+        let (coordinator, devices, request, library) = try setup(builder: FakeBuilder(fail: true, hold: false,
+            failureDetail: "Maximum number of apps for free development has been reached"))
+        await devices.configure(queries: [[DeviceApp(bundleID: "com.example.fixture")]])
+        await devices.assertOnFirstQuery {
+            let snapshot = try? await library.load()
+            guard snapshot?.lastOperation?.stage == .failed,
+                  let logPath = snapshot?.lastOperation?.failureLogPath,
+                  let contents = try? String(contentsOfFile: logPath, encoding: .utf8) else { return false }
+            return contents.contains("Maximum number of apps for free development has been reached")
+        }
+        do { _ = try await coordinator.run(request, operationKind: .buildAndInstall, device: testDevice) { _, _ in }; XCTFail() } catch { }
+        let recovery = await coordinator.recovery(for: request.operationID)
+        let snapshot = try await library.load()
+        let events = await devices.recordedEvents()
+        XCTAssertEqual(recovery?.apps.map(\.bundleID), ["com.example.fixture"])
+        XCTAssertEqual(snapshot.lastOperation?.stage, .failed)
+        XCTAssertEqual(events.suffix(1).first, "query:\(testDevice.id):1")
+        let firstQueryAssertionPassed = await devices.firstQueryPassedAssertion()
+        XCTAssertEqual(firstQueryAssertionPassed, true)
+    }
+
+    func testFailedOperationPersistenceExposesNoRecoveryAndDoesNotQueryInventory() async throws {
+        let (coordinator, devices, request, library) = try setup(builder: FakeBuilder(fail: true, hold: false,
+            failureDetail: "Maximum number of apps for free development has been reached"))
+        await library.failResultSave()
+        do { _ = try await coordinator.run(request, operationKind: .buildAndInstall, device: testDevice) { _, _ in }; XCTFail() } catch { }
+        let recovery = await coordinator.recovery(for: request.operationID)
+        let events = await devices.recordedEvents()
+        XCTAssertNil(recovery)
+        XCTAssertEqual(events.filter { $0.hasPrefix("query:") }.count, 0)
+    }
+
+    func testFailedInitialRecoveryQueryPreservesButMarksRecentInventoryStale() async throws {
+        let (coordinator, devices, request, library) = try setup(builder: FakeBuilder(fail: true, hold: false,
+            failureDetail: "Maximum number of apps for free development has been reached"))
+        let cached = InstalledApp(bundleID: "com.example.cached", displayName: "Cached fixture")
+        let observedAt = Date()
+        try await library.update { snapshot in
+            snapshot.installedAppsByDeviceID[testDevice.id] = InstalledAppsSnapshot(
+                observedAt: observedAt, apps: [cached])
+        }
+        await devices.configure(queries: [], failing: [1])
+
+        do {
+            _ = try await coordinator.run(request, operationKind: .buildAndInstall, device: testDevice) { _, _ in }
+            XCTFail("Expected the free-account app-limit failure")
+        } catch let error as OperationError {
+            XCTAssertEqual(error.category, .freeAccountAppLimit)
+            XCTAssertTrue(error.diagnostic?.contains("Maximum number of apps") == true)
+        }
+
+        let snapshot = try await library.load()
+        let inventory = try XCTUnwrap(snapshot.installedAppsByDeviceID[testDevice.id])
+        XCTAssertEqual(inventory.observedAt, observedAt)
+        XCTAssertEqual(inventory.apps, [cached])
+        XCTAssertEqual(InstalledAppsPolicy.freshness(of: inventory), .stale)
+        XCTAssertEqual(snapshot.lastOperation?.stage, .failed)
+        XCTAssertNotNil(snapshot.lastOperation?.failureLogPath)
+        XCTAssertNotNil(snapshot.lastOperation?.inventoryRefreshFailure)
+        let recovery = await coordinator.recovery(for: request.operationID)
+        let retryAvailable = await coordinator.retryIsAvailable(for: request.operationID)
+        XCTAssertNil(recovery)
+        XCTAssertFalse(retryAvailable)
+        do {
+            _ = try await coordinator.confirmRemoval(operationID: request.operationID,
+                currentDeviceID: testDevice.id, bundleID: cached.bundleID, confirmed: true)
+            XCTFail("A failed inventory refresh must not enable removal")
+        } catch { XCTAssertEqual(error as? InstalledAppRecoveryError, .unavailable) }
+    }
+
+    func testFailureLogPersistenceExposesNoRecoveryAndDoesNotQueryInventory() async throws {
+        let blockedLogDirectory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try Data("fixture file blocks directory creation".utf8).write(to: blockedLogDirectory)
+        let (coordinator, devices, request, _) = try setup(builder: FakeBuilder(fail: true, hold: false,
+            failureDetail: "Maximum number of apps for free development has been reached"), logDirectory: blockedLogDirectory)
+        do { _ = try await coordinator.run(request, operationKind: .buildAndInstall, device: testDevice) { _, _ in }; XCTFail() } catch { }
+        let recovery = await coordinator.recovery(for: request.operationID)
+        let events = await devices.recordedEvents()
+        XCTAssertNil(recovery)
+        XCTAssertEqual(events.filter { $0.hasPrefix("query:") }.count, 0)
+    }
+
+    func testCancellationDuringRecoveryAwaitedBoundariesPreventsRemovalAndRetry() async throws {
+        enum Boundary { case discovery, secondQuery, persistence }
+        for boundary in [Boundary.discovery, .secondQuery, .persistence] {
+            let (coordinator, devices, request, library) = try setup(builder: FakeBuilder(fail: true, hold: false,
+                failureDetail: "Maximum number of apps for free development has been reached"))
+            let app = DeviceApp(bundleID: "com.example.fixture")
+            await devices.configure(queries: [[app], [app]])
+            do { _ = try await coordinator.run(request, operationKind: .buildAndInstall, device: testDevice) { _, _ in }; XCTFail() } catch { }
+            let preparedRecovery = await coordinator.recovery(for: request.operationID)
+            XCTAssertNotNil(preparedRecovery)
+            let gate = AsyncGate()
+            switch boundary {
+            case .discovery: await devices.suspendDiscovery(on: gate)
+            case .secondQuery: await devices.suspendQuery(2, on: gate)
+            case .persistence: await library.suspendNextInventorySave(on: gate)
+            }
+            let confirmation = Task {
+                try await coordinator.confirmRemoval(operationID: request.operationID, currentDeviceID: testDevice.id,
+                    bundleID: app.bundleID, confirmed: true)
+            }
+            let entered = await gate.waitUntilEntered()
+            guard entered else {
+                let events = await devices.recordedEvents()
+                let recovery = await coordinator.recovery(for: request.operationID)
+                XCTFail("Expected operation to reach its gated await; boundary=\(String(describing: boundary)), events=\(events), recovery=\(String(describing: recovery))")
+                await gate.release()
+                _ = try? await confirmation.value
+                continue
+            }
+            await coordinator.cancel(operationID: request.operationID)
+            await gate.release()
+            do { _ = try await confirmation.value; XCTFail("Expected cancellation") } catch { XCTAssertTrue(error is CancellationError) }
+            let events = await devices.recordedEvents()
+            XCTAssertFalse(events.contains { $0.hasPrefix("remove:") })
+            let retryAvailable = await coordinator.retryIsAvailable(for: request.operationID)
+            XCTAssertFalse(retryAvailable)
+        }
+    }
+
+    func testSecondInventoryQueryFailureAbortsBeforeRemovalAndRetry() async throws {
+        let (coordinator, devices, request, _) = try setup(builder: FakeBuilder(fail: true, hold: false,
+            failureDetail: "Maximum number of apps for free development has been reached"))
+        let app = DeviceApp(bundleID: "com.example.fixture")
+        await devices.configure(queries: [[app]], failing: [2])
+        do { _ = try await coordinator.run(request, operationKind: .buildAndInstall, device: testDevice) { _, _ in }; XCTFail() } catch { }
+        do { _ = try await coordinator.confirmRemoval(operationID: request.operationID, currentDeviceID: testDevice.id,
+            bundleID: app.bundleID, confirmed: true); XCTFail("Expected second inventory query failure") }
+        catch { XCTAssertTrue(error is OperationError) }
+        let events = await devices.recordedEvents()
+        let retryAvailable = await coordinator.retryIsAvailable(for: request.operationID)
+        XCTAssertFalse(events.contains { $0.hasPrefix("remove:") })
+        XCTAssertFalse(retryAvailable)
+    }
+
+    @MainActor
+    func testLimitRecoveryRequiresConfirmationAndQueriesBeforeExactRemovalThenVerifies() async throws {
+        let (coordinator, devices, request, library) = try setup(builder: FakeBuilder(fail: true, hold: false,
+            failureDetail: "Maximum number of apps for free development has been reached"))
+        let picker = DevicePickerViewModel(service: devices)
+        await picker.refresh()
+        let refreshedDevice = try XCTUnwrap(picker.devices.first)
+        XCTAssertEqual(refreshedDevice.lastObservation?.isLocked, false)
+        let selected = DeviceApp(bundleID: "com.example.fixture", displayName: "Fixture app")
+        let other = DeviceApp(bundleID: "com.example.other")
+        await devices.configure(queries: [[selected, other], [selected, other], [other]])
+        await devices.configureDiscoveries([[refreshedDevice]])
+        do { _ = try await coordinator.run(request, operationKind: .renewAndInstall, device: refreshedDevice) { _, _ in }; XCTFail() } catch { }
+        do {
+            _ = try await coordinator.confirmRemoval(operationID: request.operationID, currentDeviceID: refreshedDevice.id,
+                bundleID: selected.bundleID, confirmed: false)
+            XCTFail("Cancellation must not remove")
+        } catch { XCTAssertEqual(error as? InstalledAppRecoveryError, .notConfirmed) }
+        let eventsBeforeConfirm = await devices.recordedEvents()
+        XCTAssertFalse(eventsBeforeConfirm.contains { $0.hasPrefix("remove:") })
+        let updated = try await coordinator.confirmRemoval(operationID: request.operationID, currentDeviceID: refreshedDevice.id,
+            bundleID: selected.bundleID, confirmed: true)
+        XCTAssertEqual(updated.apps.map(\.bundleID), [other.bundleID])
+        let retryAvailable = await coordinator.retryIsAvailable(for: request.operationID)
+        XCTAssertTrue(retryAvailable)
+        let events = await devices.recordedEvents()
+        XCTAssertEqual(events.suffix(3), ["query:\(refreshedDevice.id):2", "remove:\(refreshedDevice.id):\(selected.bundleID)", "query:\(refreshedDevice.id):3"])
+        do {
+            _ = try await coordinator.confirmRemoval(operationID: request.operationID, currentDeviceID: testDevice.id,
+                bundleID: other.bundleID, confirmed: true)
+            XCTFail("Only one removal is allowed")
+        } catch { XCTAssertEqual(error as? InstalledAppRecoveryError, .unavailable) }
+        do {
+            _ = try await coordinator.retryInstallation(request, operationID: request.operationID,
+                operationKind: .buildAndInstall, device: refreshedDevice, progress: { _, _ in })
+            XCTFail("The repeated limit must remain a failed explicit retry")
+        } catch { }
+        let retryRecovery = await coordinator.recovery(for: request.operationID)
+        XCTAssertNil(retryRecovery, "A retry that repeats the limit must not expose another cleanup")
+    }
+
+    func testRecoveryRejectsChangedDeviceMissingOrAmbiguousSelectionAndFailedQueries() async throws {
+        for (queries, bundle, expected) in [
+            ([[DeviceApp(bundleID: "com.example.fixture")]], "com.example.fixture", InstalledAppRecoveryError.appMissingOrAmbiguous),
+            ([[DeviceApp(bundleID: "com.example.fixture")], []], "com.example.fixture", .appMissingOrAmbiguous),
+            ([[DeviceApp(bundleID: "com.example.fixture"), DeviceApp(bundleID: "com.example.fixture")]], "com.example.fixture", .appMissingOrAmbiguous)
+        ] {
+            let (coordinator, devices, request, _) = try setup(builder: FakeBuilder(fail: true, hold: false,
+                failureDetail: "Maximum number of apps for free development has been reached"))
+            await devices.configure(queries: queries)
+            do { _ = try await coordinator.run(request, operationKind: .buildAndInstall, device: testDevice) { _, _ in }; XCTFail() } catch { }
+            do { _ = try await coordinator.confirmRemoval(operationID: request.operationID, currentDeviceID: testDevice.id,
+                bundleID: bundle, confirmed: true); XCTFail() }
+            catch { XCTAssertEqual(error as? InstalledAppRecoveryError, expected) }
+            let removalEvents = await devices.recordedEvents()
+            XCTAssertFalse(removalEvents.contains { $0.hasPrefix("remove:") })
+        }
+
+        let changed = DeviceSelection(id: "alternate", name: "Other", platform: "iOS", pairingState: "paired",
+            lastObservation: DeviceObservation(observedAt: Date(), connectionState: .connected, transport: "USB", isLocked: false))
+        let disconnected = DeviceSelection(id: testDevice.id, name: "Fixture", platform: "iOS", pairingState: "paired",
+            lastObservation: DeviceObservation(observedAt: Date(), connectionState: .disconnected, transport: "USB", isLocked: false))
+        let locked = DeviceSelection(id: testDevice.id, name: "Fixture", platform: "iOS", pairingState: "paired",
+            lastObservation: DeviceObservation(observedAt: Date(), connectionState: .connected, transport: "USB", isLocked: true))
+        for invalidDevice in [changed, disconnected, locked] {
+            let (coordinator, devices, request, _) = try setup(builder: FakeBuilder(fail: true, hold: false,
+                failureDetail: "Maximum number of apps for free development has been reached"))
+            await devices.configure(queries: [[DeviceApp(bundleID: "com.example.fixture")]])
+            await devices.configureDiscoveries([[testDevice], [invalidDevice]])
+            do { _ = try await coordinator.run(request, operationKind: .buildAndInstall, device: testDevice) { _, _ in }; XCTFail() } catch { }
+            do { _ = try await coordinator.confirmRemoval(operationID: request.operationID, currentDeviceID: testDevice.id,
+                bundleID: "com.example.fixture", confirmed: true); XCTFail("Invalid device state must stop removal") }
+            catch { XCTAssertEqual(error as? InstalledAppRecoveryError, .deviceChanged) }
+            let events = await devices.recordedEvents()
+            XCTAssertFalse(events.contains { $0.hasPrefix("remove:") })
+        }
+
+        let (coordinator, devices, request, _) = try setup(builder: FakeBuilder(fail: true, hold: false,
+            failureDetail: "Maximum number of apps for free development has been reached"))
+        await devices.configure(queries: [], failing: [1])
+        do { _ = try await coordinator.run(request, operationKind: .buildAndInstall, device: testDevice) { _, _ in }; XCTFail() } catch { }
+        let recovery = await coordinator.recovery(for: request.operationID)
+        XCTAssertNil(recovery)
+    }
+
+    func testRemovalFailureOrUnverifiedRemovalCannotEnableRetry() async throws {
+        let (coordinator, devices, request, library) = try setup(builder: FakeBuilder(fail: true, hold: false,
+            failureDetail: "Maximum number of apps for free development has been reached"))
+        let app = DeviceApp(bundleID: "com.example.fixture")
+        await devices.configure(queries: [[app], [app]], removeFails: true)
+        do { _ = try await coordinator.run(request, operationKind: .buildAndInstall, device: testDevice) { _, _ in }; XCTFail() } catch { }
+        do { _ = try await coordinator.confirmRemoval(operationID: request.operationID, currentDeviceID: testDevice.id,
+            bundleID: app.bundleID, confirmed: true); XCTFail() } catch { }
+        let retryAvailable = await coordinator.retryIsAvailable(for: request.operationID)
+        XCTAssertFalse(retryAvailable)
+        let snapshot = try await library.load()
+        let inventory = snapshot.installedAppsByDeviceID[testDevice.id]
+        XCTAssertEqual(inventory?.apps.map(\.bundleID), [app.bundleID])
+        XCTAssertEqual(InstalledAppsPolicy.freshness(of: inventory), .stale)
+    }
+
+    func testCancellationBeforeConfirmationDisablesRecoveryWithoutRemoval() async throws {
+        let (coordinator, devices, request, _) = try setup(builder: FakeBuilder(fail: true, hold: false,
+            failureDetail: "Maximum number of apps for free development has been reached"))
+        await devices.configure(queries: [[DeviceApp(bundleID: "com.example.fixture")]])
+        do { _ = try await coordinator.run(request, operationKind: .buildAndInstall, device: testDevice) { _, _ in }; XCTFail() } catch { }
+        await coordinator.cancel(operationID: request.operationID)
+        do { _ = try await coordinator.confirmRemoval(operationID: request.operationID, currentDeviceID: testDevice.id,
+            bundleID: "com.example.fixture", confirmed: true); XCTFail() }
+        catch { XCTAssertTrue(error is CancellationError) }
+        let events = await devices.recordedEvents()
+        let recovery = await coordinator.recovery(for: request.operationID)
+        XCTAssertFalse(events.contains { $0.hasPrefix("remove:") })
+        XCTAssertNil(recovery)
+    }
+
+    func testFailedPostRemovalQueryAndSuccessfulCommandStillListingAppMarkInventoryStale() async throws {
+        let app = DeviceApp(bundleID: "com.example.fixture")
+        for (queries, failures) in [([[app], [app]], Set([3])), ([[app], [app], [app]], Set<Int>())] {
+            let (coordinator, devices, request, library) = try setup(builder: FakeBuilder(fail: true, hold: false,
+                failureDetail: "Maximum number of apps for free development has been reached"))
+            await devices.configure(queries: queries, failing: failures)
+            do { _ = try await coordinator.run(request, operationKind: .buildAndInstall, device: testDevice) { _, _ in }; XCTFail() } catch { }
+            do { _ = try await coordinator.confirmRemoval(operationID: request.operationID, currentDeviceID: testDevice.id,
+                bundleID: app.bundleID, confirmed: true); XCTFail() } catch { }
+            let snapshot = try await library.load()
+            let inventory = snapshot.installedAppsByDeviceID[testDevice.id]
+            XCTAssertEqual(inventory?.observedAt == nil ? nil : inventory?.apps.first?.bundleID, app.bundleID)
+            XCTAssertEqual(InstalledAppsPolicy.freshness(of: inventory), .stale)
+            let retry = await coordinator.retryIsAvailable(for: request.operationID)
+            XCTAssertFalse(retry)
+        }
+    }
+
+    private func setup(builder: FakeBuilder, previousExpiry: Date? = nil, failInstall: Bool = false,
+                       mismatchIdentity: Bool = false, logDirectory: URL? = nil) throws
         -> (BuildCoordinator, FakeDevices, BuildRequest, MemoryLibrary) {
         let projectURL = FileManager.default.temporaryDirectory.appendingPathComponent("fixture-\(UUID().uuidString).xcodeproj", isDirectory: true)
         try FileManager.default.createDirectory(at: projectURL, withIntermediateDirectories: true)
@@ -167,8 +535,9 @@ final class BuildCoordinatorTests: XCTestCase {
             lastInstallation: previousExpiry.map { InstallationProvenance(deviceID: testDevice.id, bundleID: "example.app", artifactSHA256: "old", embeddedProfileExpiry: $0, installedAt: $0, lastObservedAt: $0) })
         let library = MemoryLibrary(LibrarySnapshot(projects: [project]))
         let devices = FakeDevices(failInstall: failInstall, mismatchIdentity: mismatchIdentity)
+        let resolvedLogDirectory = logDirectory ?? FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let coordinator = BuildCoordinator(library: library, deviceService: devices, builder: builder,
-            artifactInspector: FakeArtifactInspector(), logStore: FailureLogStore(directoryURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)))
+            artifactInspector: FakeArtifactInspector(), logStore: FailureLogStore(directoryURL: resolvedLogDirectory))
         let request = BuildRequest(project: project, projectURL: projectURL,
             derivedDataURL: BuildCoordinator.derivedDataDirectory(for: project), destinationDeviceID: testDevice.id)
         return (coordinator, devices, request, library)
@@ -176,4 +545,4 @@ final class BuildCoordinatorTests: XCTestCase {
 }
 
 private let testDevice = DeviceSelection(id: "device-id", name: "Fixture iPhone", platform: "iOS", pairingState: "paired",
-    lastObservation: DeviceObservation(observedAt: Date(), connectionState: .connected, transport: "USB"))
+    lastObservation: DeviceObservation(observedAt: Date(), connectionState: .connected, transport: "USB", isLocked: false))

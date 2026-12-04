@@ -11,6 +11,7 @@ final class AppContainer: ObservableObject {
     }
     let coordinator: BuildCoordinator
     private let deviceService: PairedDeviceService
+    private let failureLogStore: FailureLogStore
     private var deviceObservation: AnyCancellable?
     @Published private(set) var lastOperation: OperationResult?
 
@@ -19,6 +20,9 @@ final class AppContainer: ObservableObject {
         let runner = ProcessCommandRunner()
         let deviceService = PairedDeviceService(commandRunner: runner)
         self.deviceService = deviceService
+        let failureLogStore = FailureLogStore(directoryURL: FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("AppShelf/Logs", isDirectory: true))
+        self.failureLogStore = failureLogStore
         let inspector = XcodeProjectInspector(commandRunner: runner)
         self.store = store
         self.projects = ProjectLibraryViewModel(store: store, inspector: inspector)
@@ -27,8 +31,7 @@ final class AppContainer: ObservableObject {
             library: store, deviceService: deviceService,
             builder: XcodeAppBuilder(commandRunner: runner),
             artifactInspector: AppArtifactInspector(profileDecoder: ProfileDecoder(commandRunner: runner)),
-            logStore: FailureLogStore(directoryURL: FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-                .appendingPathComponent("AppShelf/Logs", isDirectory: true))
+            logStore: failureLogStore
         )
         observeDevices()
     }
@@ -58,8 +61,37 @@ final class AppContainer: ObservableObject {
         if let snapshot = try? await store.load() { lastOperation = snapshot.lastOperation }
     }
 
-    func installedApps(on device: DeviceSelection) async throws -> [DeviceApp] {
-        try await deviceService.listApps(deviceID: device.id)
+    /// Writes local redacted details for UI failures that occur outside a build operation.
+    func saveDiagnosticLog(stage: OperationStage, message: String, detail: String?) async -> String? {
+        let operationID = UUID()
+        let logStore = failureLogStore
+        return await Task.detached(priority: .utility) {
+            let output = detail.map { CommandOutput(stdout: "", stderr: $0, terminationStatus: 1) }
+            return try? logStore.save(operationID: operationID, stage: stage,
+                                      message: message, commandOutput: output).path
+        }.value
+    }
+
+    /// Queries exactly the selected device and persists only a successful result.
+    /// A thrown refresh leaves the previous successful snapshot untouched.
+    func refreshInstalledApps(on device: DeviceSelection, observedAt: Date? = nil) async throws -> InstalledAppsObservation {
+        let apps = try await deviceService.listApps(deviceID: device.id)
+        let successfulObservationTime = observedAt ?? .now
+        let saved = try await store.recordInstalledApps(deviceID: device.id, apps: apps, observedAt: successfulObservationTime)
+        guard let snapshot = saved.installedAppsByDeviceID[device.id] else {
+            throw OperationError.persistenceFailed("The installed-app observation was not available after saving.")
+        }
+        return InstalledAppsObservation(deviceID: device.id, apps: snapshot.apps, observedAt: snapshot.observedAt,
+                                        freshness: InstalledAppsPolicy.freshness(of: snapshot, now: successfulObservationTime),
+                                        refreshFailed: false)
+    }
+
+    /// Loads only the selected device's successful cached snapshot.
+    func installedAppsObservation(on device: DeviceSelection, now: Date = .now, refreshFailed: Bool = false) async -> InstalledAppsObservation? {
+        guard let snapshot = try? await store.load().installedAppsByDeviceID[device.id] else { return nil }
+        return InstalledAppsObservation(deviceID: device.id, apps: snapshot.apps, observedAt: snapshot.observedAt,
+                                        freshness: InstalledAppsPolicy.freshness(of: snapshot, now: now),
+                                        refreshFailed: refreshFailed || snapshot.isStale)
     }
 
     private func observeDevices() {

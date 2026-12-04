@@ -99,3 +99,19 @@ The earlier unavailable-device UI path gave the reconnect/refresh instruction ab
 - Keep the current hotspot/network configuration intact. USB isolation is deferred; no unplug/re-pair/network experiment is part of this checklist.
 - Visible Mac UI control was used to inspect and operate AppShelf for the observations recorded above.
 - Record observed facts only. If an operation is blocked or a capability cannot be measured safely, mark it blocked/unknown with the reason rather than inferring support.
+
+## Installed-app inventory and error alerts — 2026-12-05
+
+Executed from the repository root:
+
+```sh
+xcodebuild -project AppShelf.xcodeproj -scheme AppShelf -destination 'platform=macOS' -derivedDataPath /tmp/AppShelf-MacApp/DerivedData build
+xcodebuild -project AppShelf.xcodeproj -scheme AppShelf -destination 'platform=macOS' -derivedDataPath /tmp/AppShelf-MacApp/DerivedData test
+```
+
+Results:
+
+- Build succeeded.
+- Full test suite succeeded: **112 passed, 0 failed, 0 skipped**. Result bundle: `/tmp/AppShelf-MacApp/DerivedData/Logs/Test/Test-AppShelf-2026.12.05_06-34-36-+0800.xcresult`.
+- Synthetic fixtures cover per-device inventory persistence and migration, current/stale/unknown status and 120-second aging, selected project bundle identity, inventory parsing, friendly failures and diagnostic redaction, and the one-app recovery gates including confirmation, re-query, exact removal, verification, cancellation, and separate retry.
+- No manual GUI or UI automation was performed for this check. The user separately authorized a read-only phone inventory refresh for the AppShelf launch. Automated validation remained fixture-based; no install or removal test was performed.

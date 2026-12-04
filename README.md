@@ -10,7 +10,7 @@ AppShelf is a local SwiftUI Mac app for keeping a library of trusted Xcode proje
 - Shows signing expiry from the built artifact and keeps provenance for AppShelf-verified installs.
 - Stores project settings, operation results, and redacted failure logs locally on the Mac.
 
-AppShelf uses Xcode-managed signing credentials. It does not store Apple passwords or private keys. The current approved milestone does not offer app removal, automatic slot swapping, or cloud sync. Read the specification before using hardware operations.
+AppShelf uses Xcode-managed signing credentials. It does not store Apple passwords or private keys. The approved scope permits removal of one user-selected app only after Apple reports the free-account app limit during Build & Install or Renew & Install. Automatic slot swapping and cloud sync are not included. Read the specification before using hardware operations.
 
 ## Requirements
 

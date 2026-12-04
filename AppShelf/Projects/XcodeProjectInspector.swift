@@ -40,6 +40,8 @@ struct XcodeProjectInspector: ProjectInspector, ProjectConfigurationTeamResolvin
         for scheme in schemes {
             var usableConfigurations: [String] = []
             var firstTeam: String?
+            var firstBundleIdentifier: String?
+            var bundleIdentifiersByConfiguration: [String: String] = [:]
             var hasFirstEligibleConfiguration = false
             var targetNames = Set<String>()
             for configuration in configurations {
@@ -61,14 +63,21 @@ struct XcodeProjectInspector: ProjectInspector, ProjectConfigurationTeamResolvin
                     usableConfigurations.append(configuration)
                     if !hasFirstEligibleConfiguration {
                         firstTeam = app.1["DEVELOPMENT_TEAM"] as? String
+                        firstBundleIdentifier = app.1["PRODUCT_BUNDLE_IDENTIFIER"] as? String
                         hasFirstEligibleConfiguration = true
+                    }
+                    if let bundleIdentifier = app.1["PRODUCT_BUNDLE_IDENTIFIER"] as? String,
+                       !bundleIdentifier.isEmpty {
+                        bundleIdentifiersByConfiguration[configuration] = bundleIdentifier
                     }
                 }
             }
             if ambiguous != nil { break }
             if targetNames.count > 1 { ambiguous = (scheme, targetNames.sorted()); break }
             if !usableConfigurations.isEmpty {
-                eligible.append(SchemeInspection(scheme: scheme, configurations: usableConfigurations, developmentTeam: firstTeam))
+                eligible.append(SchemeInspection(scheme: scheme, configurations: usableConfigurations, developmentTeam: firstTeam,
+                                                 bundleIdentifier: firstBundleIdentifier,
+                                                 bundleIdentifiersByConfiguration: bundleIdentifiersByConfiguration))
             }
         }
         if let ambiguous { throw XcodeProjectInspectionError.ambiguousTargets(scheme: ambiguous.0, targets: ambiguous.1) }

@@ -186,6 +186,12 @@ final class ProjectLibraryViewModel: ObservableObject {
 
     func project(id: UUID) -> TrustedProject? { snapshot.projects.first { $0.id == id } }
 
+    func bundleIdentifier(for project: TrustedProject) async -> String? {
+        let inspection = await self.inspection(for: project)
+        let selectedScheme = inspection?.schemes.first(where: { $0.scheme == project.buildSettings.scheme })
+        return selectedScheme?.bundleIdentifier(for: project.buildSettings.configuration)
+    }
+
     private func requireLoaded() -> Bool {
         guard hasLoaded else {
             message = "The saved library could not be loaded. AppShelf has blocked changes to protect it. Restore a backup or move the library file aside, then restart AppShelf."

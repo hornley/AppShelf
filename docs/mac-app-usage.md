@@ -19,15 +19,23 @@ Before the first build, open **Project Details…** and acknowledge the build-sc
 
 Choose a paired iPhone in the device selector and use **Refresh** before an operation. AppShelf displays the latest observed connection and its timestamp; after a refresh error, that state is stale. **Open** launches the last AppShelf-verified install. **Build & Install** builds, checks signing data, installs in place, verifies the installed bundle, and launches it. **Renew & Install** follows the same path and reports whether the profile expiry changed. Cancel remains available during an active build or install workflow; a stopped build does not proceed to installation.
 
+Open **Installed Apps** to see the selected phone's last successful app inventory and observation time. Use **Refresh** to query that phone. Cached results remain labeled **Last observed** when stale or when a refresh fails. Project rows derive installed status only from the selected phone's current inventory; another phone's inventory is never used for that status.
+
 ## Expiry and installation records
 
 The exact profile expiry is shown with a countdown. AppShelf checks the app and embedded app extensions and reports the earliest expiry. Missing signing information is shown as **Unknown**; dates at or before now are **Expired**. Expiry is read from the signed build artifact, not inferred from a device app name or bundle ID.
 
-The installation details refer to AppShelf's last verified install and launch, including its device, artifact digest, and observation time. A matching bundle ID or version does not prove that an app still has those exact bytes: an external same-ID replacement may not be detectable. AppShelf does not offer uninstall, slot swapping, backup, or restore actions.
+The installation details refer to AppShelf's last verified install and launch, including its device, artifact digest, and observation time. A matching bundle ID or version does not prove that an app still has those exact bytes: an external same-ID replacement may not be detectable. Inventory is a separate observation of apps on the selected phone and does not change AppShelf's installation provenance.
+
+## Free-account app limit
+
+If Apple reports the free-account app limit during **Build & Install** or **Renew & Install**, AppShelf refreshes the phone used by that operation and offers **Review Installed Apps** when the query succeeds. Choose exactly one app from the refreshed list. Before removal, AppShelf shows a confirmation naming the app and warning that removal permanently deletes its local data. Cancel leaves installed apps unchanged.
+
+After you confirm, AppShelf queries the same phone again immediately before removal. It removes only the selected app if that fresh query confirms the app is still present. AppShelf refreshes inventory afterward and offers a separate **Retry Installation** action only when removal is confirmed. Retry is never automatic. Other errors and cancellation do not offer cleanup, and AppShelf does not automatically remove another app.
 
 ## Local data and diagnostics
 
-The versioned project library, bookmarks, project settings, device selection, and last operation are stored in `~/Library/Application Support/AppShelf/library.json`. Per-project DerivedData is stored under `~/Library/Application Support/AppShelf/DerivedData/`; failure diagnostics are under `~/Library/Application Support/AppShelf/Logs/`. AppShelf preserves an unreadable or unsupported library instead of replacing it. Use **Show Log** after a failed operation to reveal its local diagnostic file.
+The versioned project library, bookmarks, project settings, device selection, per-device installed-app inventory, and last operation are stored in `~/Library/Application Support/AppShelf/library.json`. Per-project DerivedData is stored under `~/Library/Application Support/AppShelf/DerivedData/`; redacted failure diagnostics are under `~/Library/Application Support/AppShelf/Logs/`. AppShelf preserves an unreadable or unsupported library instead of replacing it. Failure alerts explain the next step; use **Show Details** to reveal the local diagnostic when one is available.
 
 ## Build, test, and run
 

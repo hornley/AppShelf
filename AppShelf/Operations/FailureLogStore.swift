@@ -3,6 +3,16 @@ import Foundation
 struct FailureLogStore: Sendable {
     var directoryURL: URL
 
+    /// Writes a friendly summary and keeps any raw failure detail in the redacted
+    /// local log, never in the alert text.
+    func save(operationID: UUID, stage: OperationStage, error: OperationError) throws -> URL {
+        let output = error.diagnostic.map {
+            CommandOutput(stdout: "", stderr: $0, terminationStatus: 1)
+        }
+        return try save(operationID: operationID, stage: stage,
+                        message: error.localizedDescription, commandOutput: output)
+    }
+
     func save(operationID: UUID, stage: OperationStage, message: String,
               commandOutput: CommandOutput? = nil) throws -> URL {
         try FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
@@ -22,6 +32,7 @@ struct FailureLogStore: Sendable {
         var block: String?
         var quotedCredential: Character?
         var pendingCredentialValue = false
+        var pendingProfileValue = false
         for line in text.components(separatedBy: .newlines) {
             let lower = line.lowercased()
             if let quote = quotedCredential {
@@ -30,17 +41,35 @@ struct FailureLogStore: Sendable {
             }
             if pendingCredentialValue {
                 if line.trimmingCharacters(in: .whitespaces).isEmpty { continue }
-                if let quote = firstQuote(in: line) {
+                if isSensitiveHeader(lower) {
                     pendingCredentialValue = false
-                    if !containsUnescapedQuote(quote, in: String(line.drop(while: { $0.isWhitespace }).dropFirst())) {
-                        quotedCredential = quote
+                } else {
+                    pendingCredentialValue = false
+                    if let quote = firstQuote(in: line) {
+                        if !containsUnescapedQuote(quote, in: String(line.drop(while: { $0.isWhitespace }).dropFirst())) {
+                            quotedCredential = quote
+                        }
                     }
+                    output.append("[redacted credential-bearing diagnostic]")
+                    continue
                 }
-                continue
+            }
+            if pendingProfileValue {
+                if line.trimmingCharacters(in: .whitespaces).isEmpty { continue }
+                pendingProfileValue = false
+                if !isSensitiveHeader(lower) {
+                    output.append("[redacted sensitive diagnostic]")
+                    continue
+                }
             }
             if let closing = block {
-                if (closing == "environment" && (line.isEmpty || lower.contains("end environment") || lower.contains("end env"))) ||
+                if (closing == "environment" && isEnvironmentTerminator(line)) ||
                     (closing != "environment" && lower.contains(closing)) { block = nil }
+                continue
+            }
+            if isEmptyPrivateKeyHeader(lower) {
+                output.append("[redacted sensitive diagnostic]")
+                pendingCredentialValue = true
                 continue
             }
             if lower.contains("-----begin") {
@@ -48,10 +77,19 @@ struct FailureLogStore: Sendable {
                 if !lower.contains("-----end") { block = "-----end" }
                 continue
             }
-            if lower.contains("<?xml") || lower.contains("<plist") || lower.contains("embedded.mobileprovision") || lower.contains("provisioning profile") {
+            if lower.contains("<?xml") || lower.contains("<plist") {
                 output.append("[redacted sensitive block]")
-                if (lower.contains("<plist") || lower.contains("<?xml") || lower.contains("embedded.mobileprovision") || lower.contains("provisioning profile")) && !lower.contains("</plist>") {
+                if !lower.contains("</plist>") {
                     block = "</plist>"
+                }
+                continue
+            }
+            if lower.contains("embedded.mobileprovision") || lower.contains("provisioning profile uuid") {
+                output.append("[redacted sensitive diagnostic]")
+                let valueStart = line.firstIndex(where: { $0 == ":" || $0 == "=" })
+                if let valueStart,
+                   line[line.index(after: valueStart)...].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    pendingProfileValue = true
                 }
                 continue
             }
@@ -61,7 +99,7 @@ struct FailureLogStore: Sendable {
                 if !lower.contains("</\(tag)>") { block = "</\(tag)>" }
                 continue
             }
-            if lower.contains("environment variables:") || lower == "environment variables" || lower == "env:" {
+            if isEnvironmentHeader(lower) {
                 output.append("[redacted environment block]")
                 block = "environment"
                 continue
@@ -87,6 +125,28 @@ struct FailureLogStore: Sendable {
         }
         let retained = output.suffix(80).map { String($0.prefix(2000)) }.joined(separator: "\n")
         return prefixUTF8(retained, maximumBytes: 160_000)
+    }
+
+    private static func isEnvironmentHeader(_ lower: String) -> Bool {
+        lower.contains("environment variables:") || lower == "environment variables" || lower == "env:"
+    }
+
+    private static func isEnvironmentTerminator(_ line: String) -> Bool {
+        let terminator = line.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return ["end environment variables", "end environment", "end env"].contains(terminator)
+    }
+
+    private static func isSensitiveHeader(_ lower: String) -> Bool {
+        hasPendingCredentialValue(in: lower) || isEmptyPrivateKeyHeader(lower) || isEnvironmentHeader(lower) || lower.contains("-----begin") || lower.contains("<?xml") ||
+            lower.contains("<plist") || lower.contains("<data") || lower.contains("<string") ||
+            lower.contains("embedded.mobileprovision") || lower.contains("provisioning profile") ||
+            lower.contains("private key") || lower.contains("privatekey") || lower.contains("developer_team") ||
+            lower.contains("teamidentifier") || lower.contains("application-identifier") || lower.contains("<dict>")
+    }
+
+    private static func isEmptyPrivateKeyHeader(_ lower: String) -> Bool {
+        (lower.contains("private key") || lower.contains("private_key") || lower.contains("privatekey")) &&
+            hasPendingCredentialValue(in: lower)
     }
 
     private static func redactCredentials(in line: String) -> String {

@@ -50,6 +50,130 @@ final class ProjectLibraryStoreTests: XCTestCase {
         XCTAssertEqual(loaded.projects[0].trustedForBuildScripts, true)
     }
 
+    func testInstalledInventoryPersistsPerDeviceAcrossReloads() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appendingPathComponent("library.json")
+        let store = ProjectLibraryStore(fileURL: file)
+        let observedAt = Date(timeIntervalSince1970: 1_800_000_000)
+        try await store.recordInstalledApps(deviceID: "synthetic-device-a",
+                                            apps: [DeviceApp(bundleID: "org.example.alpha", displayName: "Alpha",
+                                                             version: "2.4", metadata: ["category": "utility"])],
+                                            observedAt: observedAt)
+        try await store.recordInstalledApps(deviceID: "synthetic-device-b", apps: [DeviceApp(bundleID: "org.example.beta")],
+                                            observedAt: observedAt)
+
+        let reloaded = try await ProjectLibraryStore(fileURL: file).load()
+        XCTAssertEqual(reloaded.installedAppsByDeviceID["synthetic-device-a"]?.observedAt, observedAt)
+        XCTAssertEqual(reloaded.installedAppsByDeviceID["synthetic-device-a"]?.apps,
+                       [InstalledApp(bundleID: "org.example.alpha", displayName: "Alpha", version: "2.4",
+                                     metadata: ["category": "utility"])])
+        XCTAssertEqual(reloaded.installedAppsByDeviceID["synthetic-device-b"]?.apps.map(\.bundleID), ["org.example.beta"])
+        let serialized = try String(contentsOf: file, encoding: .utf8)
+        XCTAssertFalse(serialized.contains("deviceName"))
+    }
+
+    func testVersionOneMigrationPreservesExistingLibraryState() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appendingPathComponent("library.json")
+        let bookmark = ProjectBookmark(data: Data([4, 5]), displayPath: "/fixture/Trusted.xcodeproj", isStale: false)
+        let provenance = InstallationProvenance(deviceID: "synthetic-device", bundleID: "org.example.app",
+                                                artifactSHA256: "fixture-hash", embeddedProfileExpiry: nil,
+                                                installedAt: Date(timeIntervalSince1970: 100),
+                                                lastObservedAt: Date(timeIntervalSince1970: 200))
+        let project = TrustedProject(name: "Trusted", kind: .xcodeProject, bookmark: bookmark,
+                                     buildSettings: ProjectBuildSettings(scheme: "Fixture", configuration: "Debug", developmentTeam: nil),
+                                     trustedForBuildScripts: true, lastInstallation: provenance)
+        let device = DeviceSelection(id: "synthetic-device", name: "Fixture Phone", platform: "iOS",
+                                     pairingState: "paired", lastObservation: nil)
+        let operation = OperationResult(operationID: UUID(), stage: .completed, message: "Fixture complete",
+                                        completedAt: Date(timeIntervalSince1970: 300), failureLogPath: nil)
+        let versionOne = LibrarySnapshot(schemaVersion: 1, projects: [project], selectedDevice: device,
+                                         lastOperation: operation)
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: encoder.encode(versionOne)) as? [String: Any])
+        object.removeValue(forKey: "installedAppsByDeviceID")
+        try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]).write(to: file)
+
+        let migrated = try await ProjectLibraryStore(fileURL: file).load()
+        XCTAssertEqual(migrated.schemaVersion, LibrarySnapshot.currentSchemaVersion)
+        XCTAssertEqual(migrated.projects.first?.bookmark.displayPath, bookmark.displayPath)
+        XCTAssertEqual(migrated.projects.first?.bookmark.data, bookmark.data)
+        XCTAssertEqual(migrated.projects.first?.lastInstallation?.artifactSHA256, "fixture-hash")
+        XCTAssertTrue(migrated.projects.first?.trustedForBuildScripts == true)
+        XCTAssertEqual(migrated.selectedDevice?.id, "synthetic-device")
+        XCTAssertEqual(migrated.lastOperation?.message, "Fixture complete")
+        XCTAssertTrue(migrated.installedAppsByDeviceID.isEmpty)
+        let migratedObject = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
+        XCTAssertEqual(migratedObject["schemaVersion"] as? Int, LibrarySnapshot.currentSchemaVersion)
+        XCTAssertNotNil(migratedObject["installedAppsByDeviceID"] as? [String: Any])
+    }
+
+    func testFailedInventoryQueryLeavesLastSuccessfulSnapshotUntouched() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appendingPathComponent("library.json")
+        let store = ProjectLibraryStore(fileURL: file)
+        let originalTime = Date(timeIntervalSince1970: 1_700_000_000)
+        try await store.recordInstalledApps(deviceID: "synthetic-device", apps: [DeviceApp(bundleID: "org.example.cached")],
+                                            observedAt: originalTime)
+
+        let service = FailedInventoryQueryFixture()
+        do {
+            let apps = try await service.listApps(deviceID: "synthetic-device")
+            try await store.recordInstalledApps(deviceID: "synthetic-device", apps: apps, observedAt: Date())
+            XCTFail("Expected the fixture query to fail")
+        } catch is InventoryFixtureError {
+            // Failed queries do not call the success-only persistence API.
+        }
+        let afterFailure = try await ProjectLibraryStore(fileURL: file).load()
+        XCTAssertEqual(afterFailure.installedAppsByDeviceID["synthetic-device"]?.observedAt, originalTime)
+        XCTAssertEqual(afterFailure.installedAppsByDeviceID["synthetic-device"]?.apps.map(\.bundleID), ["org.example.cached"])
+    }
+
+    func testInventoryWriteFailurePreservesLastSuccessfulSnapshot() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        let file = directory.appendingPathComponent("library.json")
+        let store = ProjectLibraryStore(fileURL: file)
+        let originalTime = Date(timeIntervalSince1970: 1_700_000_000)
+        try await store.recordInstalledApps(deviceID: "synthetic-device", apps: [DeviceApp(bundleID: "org.example.original")],
+                                            observedAt: originalTime)
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: directory.path)
+        do {
+            try await store.recordInstalledApps(deviceID: "synthetic-device", apps: [DeviceApp(bundleID: "org.example.replacement")],
+                                                observedAt: originalTime.addingTimeInterval(10))
+            XCTFail("Expected the atomic library write to fail")
+        } catch {
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+        }
+
+        let persisted = try await ProjectLibraryStore(fileURL: file).load()
+        XCTAssertEqual(persisted.installedAppsByDeviceID["synthetic-device"]?.observedAt, originalTime)
+        XCTAssertEqual(persisted.installedAppsByDeviceID["synthetic-device"]?.apps.map(\.bundleID), ["org.example.original"])
+    }
+
+    func testInstalledAppsCurrentStaleAndUnknownPolicy() {
+        let now = Date(timeIntervalSince1970: 2_000)
+        let current = InstalledAppsSnapshot(observedAt: now.addingTimeInterval(-119), apps: [])
+        let stale = InstalledAppsSnapshot(observedAt: now.addingTimeInterval(-120), apps: [])
+        let future = InstalledAppsSnapshot(observedAt: now.addingTimeInterval(1), apps: [])
+        XCTAssertEqual(InstalledAppsPolicy.freshness(of: current, now: now), .current)
+        XCTAssertEqual(InstalledAppsPolicy.freshness(of: stale, now: now), .stale)
+        XCTAssertEqual(InstalledAppsPolicy.freshness(of: nil, now: now), .unknown)
+        XCTAssertEqual(InstalledAppsPolicy.freshness(of: future, now: now), .unknown)
+    }
+
     func testMalformedAndUnsupportedFilesArePreserved() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -452,6 +576,15 @@ private struct StaticProjectInspector: ProjectInspector {
                                      SchemeInspection(scheme: "Other", configurations: ["Debug"], developmentTeam: nil)])
     }
 }
+
+private struct FailedInventoryQueryFixture: DeviceService {
+    func discoverPairedDevices() async throws -> [DeviceSelection] { [] }
+    func listApps(deviceID: String) async throws -> [DeviceApp] { throw InventoryFixtureError.queryFailed }
+    func install(appURL: URL, deviceID: String) async throws {}
+    func launch(bundleID: String, deviceID: String) async throws {}
+}
+
+private enum InventoryFixtureError: Error { case queryFailed }
 
 private actor ConcurrentMutationGate {
     private var remaining: Int

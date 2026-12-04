@@ -42,7 +42,10 @@ final class XcodeAppBuilderTests: XCTestCase {
         let runner = ScriptedCommands([CommandOutput(stdout: "[\(row),\(row)]", stderr: "", terminationStatus: 0)])
         let request = builderRequest()
         do { _ = try await XcodeAppBuilder(commandRunner: runner).build(request); XCTFail("Expected ambiguity error") }
-        catch { XCTAssertTrue(error.localizedDescription.contains("exactly one")) }
+        catch let error as OperationError {
+            XCTAssertEqual(error.category, .build)
+            XCTAssertTrue(error.diagnostic?.contains("exactly one runnable iPhone app target") == true)
+        }
         let requests = await runner.recorded()
         XCTAssertEqual(requests.count, 1)
     }

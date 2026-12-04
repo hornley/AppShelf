@@ -66,6 +66,82 @@ final class PairedDeviceServiceTests: XCTestCase {
         XCTAssertEqual(runner.requests[2].arguments, ["devicectl", "device", "process", "launch", "--device", exactID, "com.example.sample", "--json-output", runner.outputPaths[2]])
     }
 
+    func testInstalledAppsParseBundleIDAndAvailableDisplayMetadata() async throws {
+        let response = #"{"info":{"outcome":"success"},"result":{"apps":[{"bundleIdentifier":"com.example.reader","displayName":"Fixture Reader","version":"2.4.1","appType":"User","isRemovable":true},{"bundleID":"com.example.legacy","name":"Legacy App","shortVersion":"1.0"}]}}"#
+        let runner = FixtureCommandRunner(json: response)
+        let service = PairedDeviceService(commandRunner: runner)
+
+        let apps = try await service.listApps(deviceID: "device-fixture-42")
+
+        XCTAssertEqual(apps.count, 2)
+        XCTAssertEqual(apps[0].bundleID, "com.example.reader")
+        XCTAssertEqual(apps[0].displayName, "Fixture Reader")
+        XCTAssertEqual(apps[0].version, "2.4.1")
+        XCTAssertEqual(apps[0].metadata?["appType"], "User")
+        XCTAssertEqual(apps[0].metadata?["isRemovable"], "1")
+        XCTAssertEqual(apps[1].bundleID, "com.example.legacy")
+        XCTAssertEqual(apps[1].displayName, "Legacy App")
+        XCTAssertEqual(apps[1].version, "1.0")
+    }
+
+    func testInstalledAppsRejectMalformedAndIncompleteResults() async throws {
+        let responses = ["{", #"{"info":{"outcome":"success"},"result":{}}"#,
+                         #"{"info":{"outcome":"success"},"result":{"apps":[{"displayName":"No bundle ID"}]}}"#]
+        for response in responses {
+            let service = PairedDeviceService(commandRunner: FixtureCommandRunner(json: response))
+            do {
+                _ = try await service.listApps(deviceID: "device-fixture")
+                XCTFail("Expected invalid installed-app response")
+            } catch let error as DeviceServiceError {
+                guard case .invalidResponse = error else { return XCTFail("Unexpected error: \(error)") }
+            }
+        }
+    }
+
+    func testRemovalUsesExactDeviceAndBundleIdentifier() async throws {
+        let runner = FixtureCommandRunner(json: #"{"info":{"outcome":"success"},"result":{}}"#)
+        let service = PairedDeviceService(commandRunner: runner)
+        let deviceID = "00000000-0000-0000-0000-000000000042"
+        let bundleID = "com.example.selected-app"
+
+        try await service.removeApp(bundleID: bundleID, deviceID: deviceID)
+
+        XCTAssertEqual(runner.requests[0].arguments,
+                       ["devicectl", "device", "uninstall", "app", "--device", deviceID,
+                        bundleID, "--json-output", runner.outputPaths[0]])
+    }
+
+    func testRemovalRejectsMissingTargetAndCommandFailure() async throws {
+        let service = PairedDeviceService(commandRunner: FixtureCommandRunner(json: #"{"info":{"outcome":"success"},"result":{}}"#))
+        do {
+            try await service.removeApp(bundleID: "", deviceID: "device-fixture")
+            XCTFail("Expected empty bundle identifier to be rejected")
+        } catch let error as DeviceServiceError {
+            guard case .invalidResponse = error else { return XCTFail("Unexpected error: \(error)") }
+        }
+
+        let failing = PairedDeviceService(commandRunner: FixtureCommandRunner(status: 1, stderr: "password=fixture-secret"))
+        do {
+            try await failing.removeApp(bundleID: "com.example.selected-app", deviceID: "device-fixture")
+            XCTFail("Expected command failure")
+        } catch let error as DeviceServiceError {
+            guard case .commandFailed(let message) = error else { return XCTFail("Unexpected error: \(error)") }
+            XCTAssertFalse(message.contains("fixture-secret"))
+        }
+    }
+
+    func testRemovalRejectsUnsuccessfulStructuredOutcome() async throws {
+        let response = #"{"info":{"outcome":"failure"},"error":{"message":"password=fixture-secret"}}"#
+        let service = PairedDeviceService(commandRunner: FixtureCommandRunner(json: response))
+        do {
+            try await service.removeApp(bundleID: "com.example.selected-app", deviceID: "device-fixture")
+            XCTFail("Expected unsuccessful outcome to be rejected")
+        } catch let error as DeviceServiceError {
+            guard case .commandFailed(let message) = error else { return XCTFail("Unexpected error: \(error)") }
+            XCTAssertFalse(message.contains("fixture-secret"))
+        }
+    }
+
     func testInstallAndLaunchRequireSuccessfulStructuredOutcome() async throws {
         let exactID = "device-exact-id"
         let app = URL(fileURLWithPath: "/tmp/App.app")
@@ -105,6 +181,22 @@ final class PairedDeviceServiceTests: XCTestCase {
         XCTAssertEqual(model.selectedDevice?.lastObservation?.connectionState, .connected)
         XCTAssertEqual(model.refreshErrorAt, now)
         XCTAssertNotNil(model.refreshError)
+    }
+
+    @MainActor
+    func testSuccessfulRefreshPreservesReportedUnlockedState() async {
+        let device = DeviceSelection(id: "exact", name: "Phone", platform: "iOS", pairingState: "paired",
+            lastObservation: DeviceObservation(observedAt: Date(timeIntervalSince1970: 100),
+                connectionState: .connected, transport: "USB", isLocked: false))
+        let model = DevicePickerViewModel(service: ReturningDeviceService(device: device))
+
+        await model.refresh(now: Date(timeIntervalSince1970: 200))
+
+        XCTAssertNil(model.selectedDeviceID)
+        XCTAssertEqual(model.devices.first?.lastObservation?.observedAt, Date(timeIntervalSince1970: 200))
+        XCTAssertEqual(model.devices.first?.lastObservation?.connectionState, .connected)
+        XCTAssertEqual(model.devices.first?.lastObservation?.transport, "USB")
+        XCTAssertEqual(model.devices.first?.lastObservation?.isLocked, false)
     }
 
     private func envelope(_ devices: String...) -> String {
@@ -152,6 +244,15 @@ private final class FixtureCommandRunner: CommandRunning, @unchecked Sendable {
 private struct FailingDeviceService: DeviceService {
     func discoverPairedDevices() async throws -> [DeviceSelection] { throw DeviceServiceError.toolUnavailable("Reconnect in Xcode.") }
     func listApps(deviceID: String) async throws -> [DeviceApp] { [] }
+    func install(appURL: URL, deviceID: String) async throws {}
+    func launch(bundleID: String, deviceID: String) async throws {}
+}
+
+private struct ReturningDeviceService: DeviceService {
+    let device: DeviceSelection
+    func discoverPairedDevices() async throws -> [DeviceSelection] { [device] }
+    func listApps(deviceID: String) async throws -> [DeviceApp] { [] }
+    func removeApp(bundleID: String, deviceID: String) async throws {}
     func install(appURL: URL, deviceID: String) async throws {}
     func launch(bundleID: String, deviceID: String) async throws {}
 }

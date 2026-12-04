@@ -31,6 +31,12 @@ struct PairedDeviceService: DeviceService {
             }
             guard platform.caseInsensitiveCompare("iOS") == .orderedSame, pairing == "paired" else { return nil }
             let state: DeviceConnectionState = tunnelState == "connected" ? .connected : .disconnected
+            let lockValue = Self.string(properties["lockState"]) ?? Self.string(device["lockState"])
+            let isLocked: Bool? = lockValue.flatMap {
+                if $0.caseInsensitiveCompare("locked") == .orderedSame { return true }
+                if $0.caseInsensitiveCompare("unlocked") == .orderedSame { return false }
+                return nil
+            }
             return DeviceSelection(
                 id: identifier,
                 name: name,
@@ -39,22 +45,43 @@ struct PairedDeviceService: DeviceService {
                 lastObservation: DeviceObservation(
                     observedAt: Date(),
                     connectionState: state,
-                    transport: Self.string(connection["transportType"])
+                    transport: Self.string(connection["transportType"]),
+                    isLocked: isLocked
                 )
             )
         }
     }
 
     func listApps(deviceID: String) async throws -> [DeviceApp] {
+        guard !deviceID.isEmpty else {
+            throw DeviceServiceError.invalidResponse("A stable device identifier is required to list installed apps.")
+        }
         let data = try await runJSON(arguments: ["devicectl", "device", "info", "apps", "--device", deviceID])
         let root = try Self.successfulRoot(data)
         guard let result = root["result"] as? [String: Any], let apps = result["apps"] as? [[String: Any]] else {
             throw DeviceServiceError.invalidResponse("The installed app response did not contain a result.apps array.")
         }
-        return apps.compactMap { app in
-            guard let bundleID = Self.string(app["bundleIdentifier"]) ?? Self.string(app["bundleID"]) else { return nil }
-            return DeviceApp(bundleID: bundleID, version: Self.string(app["version"]))
+        return try apps.map { app in
+            guard let bundleID = Self.string(app["bundleIdentifier"]) ?? Self.string(app["bundleID"]) else {
+                throw DeviceServiceError.invalidResponse("An installed app record is missing its bundle identifier.")
+            }
+            let displayName = Self.string(app["displayName"]) ?? Self.string(app["name"]) ?? Self.string(app["CFBundleDisplayName"])
+            let version = Self.string(app["version"]) ?? Self.string(app["shortVersion"]) ?? Self.string(app["CFBundleShortVersionString"])
+            var metadata: [String: String] = [:]
+            for key in ["appType", "platform", "isRemovable"] {
+                if let value = Self.string(app[key]) { metadata[key] = value }
+                else if let value = app[key] as? NSNumber { metadata[key] = value.stringValue }
+            }
+            return DeviceApp(bundleID: bundleID, displayName: displayName, version: version, metadata: metadata.isEmpty ? nil : metadata)
         }
+    }
+
+    func removeApp(bundleID: String, deviceID: String) async throws {
+        guard !deviceID.isEmpty, !bundleID.isEmpty else {
+            throw DeviceServiceError.invalidResponse("A stable device identifier and exact bundle identifier are required to remove an app.")
+        }
+        let data = try await runJSON(arguments: ["devicectl", "device", "uninstall", "app", "--device", deviceID, bundleID])
+        _ = try Self.successfulRoot(data)
     }
 
     func install(appURL: URL, deviceID: String) async throws {
@@ -78,7 +105,7 @@ struct PairedDeviceService: DeviceService {
             if detail.localizedCaseInsensitiveContains("not found") || detail.localizedCaseInsensitiveContains("no such file") {
                 throw DeviceServiceError.toolUnavailable("Install or select Xcode, then reconnect the paired iPhone.")
             }
-            throw DeviceServiceError.commandFailed(detail.isEmpty ? "devicectl exited with status \(output.terminationStatus)." : detail)
+            throw DeviceServiceError.commandFailed(detail.isEmpty ? "devicectl exited with status \(output.terminationStatus)." : FailureLogStore.redact(detail))
         }
         do { return try Data(contentsOf: outputURL) }
         catch { throw DeviceServiceError.invalidResponse("devicectl did not write its JSON output file. Check the active Xcode installation.") }
@@ -104,7 +131,7 @@ struct PairedDeviceService: DeviceService {
 
     private static func failure(_ root: [String: Any], fallback: String) -> DeviceServiceError {
         let errors = root["error"] as? [String: Any]
-        let message = string(errors?["message"]) ?? string(root["message"]) ?? fallback
+        let message = FailureLogStore.redact(string(errors?["message"]) ?? string(root["message"]) ?? fallback)
         return .commandFailed(message)
     }
 

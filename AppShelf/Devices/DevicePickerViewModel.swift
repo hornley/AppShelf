@@ -32,7 +32,8 @@ final class DevicePickerViewModel: ObservableObject {
                 observed.lastObservation = DeviceObservation(
                     observedAt: now,
                     connectionState: device.lastObservation?.connectionState ?? .unavailable,
-                    transport: device.lastObservation?.transport
+                    transport: device.lastObservation?.transport,
+                    isLocked: device.lastObservation?.isLocked
                 )
                 return observed
             }
