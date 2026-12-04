@@ -1,0 +1,63 @@
+import SwiftUI
+
+struct ActivityView: View {
+    let stage: OperationStage
+    let message: String
+    let result: OperationResult?
+    let error: String?
+    let onRevealLog: () -> Void
+    let onDismissError: () -> Void
+    let onReviewInstalledApps: () -> Void
+    let onRetryInstallation: () -> Void
+    let canReviewInstalledApps: Bool
+    let canRetryInstallation: Bool
+    let recoveryBusy: Bool
+    let recoveryBusyMessage: String
+    let onCancelRecovery: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if recoveryBusy {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small).accessibilityLabel("Installed app recovery in progress")
+                    Text(recoveryBusyMessage).font(.callout).accessibilityAddTraits(.updatesFrequently)
+                    Spacer()
+                    Button("Cancel Recovery", action: onCancelRecovery)
+                        .keyboardShortcut(.cancelAction)
+                }
+            } else if stage != .idle {
+                HStack(spacing: 8) {
+                    if [.building, .installing, .inspectingArtifact, .verifyingInstallation, .launching, .validating].contains(stage) {
+                        ProgressView().controlSize(.small).accessibilityLabel("Operation in progress")
+                    } else {
+                        Image(systemName: stage == .completed ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
+                            .foregroundStyle(stage == .completed ? .green : .orange)
+                    }
+                    Text(message.isEmpty ? stage.rawValue.capitalized : message).font(.callout).accessibilityAddTraits(.updatesFrequently)
+                    Spacer()
+                    if result?.failureLogPath != nil { Button("Show Details", systemImage: "doc.text.magnifyingglass", action: onRevealLog) }
+                }
+            } else if let result {
+                HStack(spacing: 8) {
+                    Image(systemName: result.stage == .completed ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
+                        .foregroundStyle(result.stage == .completed ? .green : .orange)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(result.message).font(.callout).lineLimit(2)
+                        Text("Last operation · \(result.completedAt.formatted(date: .abbreviated, time: .shortened))").font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    if result.failureLogPath != nil { Button("Show Details", systemImage: "doc.text.magnifyingglass", action: onRevealLog) }
+                }
+            }
+            if canReviewInstalledApps { Button("Review Installed Apps", systemImage: "square.grid.2x2", action: onReviewInstalledApps) }
+            if canRetryInstallation { Button("Retry Installation", systemImage: "arrow.clockwise", action: onRetryInstallation).buttonStyle(.borderedProminent) }
+            if let error {
+                Label(error, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange).font(.callout)
+            }
+            Text("Expiry and install details describe AppShelf’s last verified installation. Inventory is a separate observation.")
+                .font(.caption).foregroundStyle(.tertiary)
+        }
+        .padding(.horizontal, 20).padding(.vertical, 12).frame(maxWidth: .infinity, alignment: .leading).background(.bar)
+        .accessibilityElement(children: .contain)
+    }
+}
