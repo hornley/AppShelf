@@ -162,6 +162,25 @@ actor BuildCoordinator: BuildInstalling {
         await progress(.completed, "Opened \(bundleID).")
     }
 
+    func openInstalledApp(bundleID: String, operationID: UUID, device: DeviceSelection,
+                          progress: @escaping @Sendable (OperationStage, String) async -> Void) async throws {
+        guard activeOperation == nil else { throw OperationError.deviceUnavailable }
+        activeOperation = operationID
+        defer { activeOperation = nil }
+        await progress(.validating, "Checking that \(bundleID) is still installed…")
+        try checkCancelled(operationID)
+        try await checkDevice(device.id)
+        try checkCancelled(operationID)
+        let apps = try await deviceService.listApps(deviceID: device.id)
+        try checkCancelled(operationID)
+        guard apps.contains(where: { $0.bundleID == bundleID }) else { throw OperationError.identityMismatch }
+        await progress(.launching, "Opening \(bundleID)…")
+        try checkCancelled(operationID)
+        do { try await deviceService.launch(bundleID: bundleID, deviceID: device.id) }
+        catch { throw OperationError.launchFailed(error.localizedDescription) }
+        await progress(.completed, "Opened \(bundleID).")
+    }
+
     func run(_ request: BuildRequest, device: DeviceSelection,
              progress: @escaping @Sendable (OperationStage, String) async -> Void) async throws -> OperationOutcome {
         try await run(request, operationKind: .buildAndInstall, device: device, progress: progress)
@@ -253,7 +272,7 @@ actor BuildCoordinator: BuildInstalling {
                 installedAt: now, lastObservedAt: now)
             let result = OperationResult(operationID: request.operationID, stage: .completed,
                 message: successMessage(previous: project.lastInstallation?.embeddedProfileExpiry, current: artifact.embeddedProfileExpiry),
-                completedAt: now, failureLogPath: nil)
+                completedAt: now, failureLogPath: nil, projectID: project.id)
             try await library.update { snapshot in
                 guard let index = snapshot.projects.firstIndex(where: { $0.id == project.id }) else { throw OperationError.projectUnavailable }
                 snapshot.projects[index].lastInstallation = provenance
@@ -289,7 +308,7 @@ actor BuildCoordinator: BuildInstalling {
                 catch { log = nil }
             }
             let result = OperationResult(operationID: request.operationID, stage: finalStage, message: message,
-                                         completedAt: Date(), failureLogPath: log?.path)
+                                         completedAt: Date(), failureLogPath: log?.path, projectID: request.project.id)
             var resultPersisted = false
             do { try await library.update { $0.lastOperation = result }; resultPersisted = true }
             catch { }

@@ -19,9 +19,9 @@ AppShelf rechecks imported project settings when the library opens and every 60 
 
 ## Choose a device and run
 
-Choose a paired iPhone in the device selector and use **Refresh** before an operation. AppShelf displays the latest observed connection and its timestamp; after a refresh error, that state is stale. **Open** launches the last AppShelf-verified install. **Build & Install** builds, checks signing data, installs in place, verifies the installed bundle, and launches it. **Renew & Install** follows the same path and reports whether the profile expiry changed. Cancel remains available during an active build or install workflow; a stopped build does not proceed to installation.
+Choose a paired iPhone in the sidebar and use its refresh control to update device and installed-app observations. AppShelf displays the latest observed connection and inventory time; stale inventory is labeled as last observed. Select a managed project to see its status and actions. **Renew & Install** is the primary action; **Build & Install** is in the more-actions menu. **Open** launches the last AppShelf-verified install. Cancel remains available during an active build or install workflow; a stopped build does not proceed to installation.
 
-Open **Installed Apps** to see the selected phone's last successful app inventory and observation time. Use **Refresh** to query that phone. Cached results remain labeled **Last observed** when stale or when a refresh fails. Project rows derive installed status only from the selected phone's current inventory; another phone's inventory is never used for that status.
+The **On this iPhone** sidebar list shows apps found in the selected phone's inventory, excluding bundle IDs already represented by managed projects. Select an unmanaged app to see its bundle ID and choose **Open**. AppShelf checks the selected phone's current inventory again before launch; if the app is no longer installed, it stops. AppShelf cannot rebuild or renew that app without its Xcode project. Project status derives only from the selected phone's inventory; another phone's inventory is never used.
 
 ## Expiry and installation records
 

@@ -40,17 +40,24 @@ struct InstalledAppsView: View {
     let device: DeviceSelection?
     let observation: InstalledAppsObservation?
     let isRefreshing: Bool
+    var managedBundleIDs: Set<String> = []
+    @Binding var selectedBundleID: String?
     let onRefresh: () -> Void
+
+    static func visibleApps(_ apps: [InstalledApp], managedBundleIDs: Set<String>) -> [InstalledApp] {
+        var seen = Set<String>()
+        return apps.filter { !managedBundleIDs.contains($0.bundleID) && seen.insert($0.bundleID).inserted }
+    }
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 10)) { timeline in
-        GroupBox {
+        VStack(alignment: .leading, spacing: 8) {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
-                    Label("Installed Apps", systemImage: "square.grid.2x2")
-                        .font(.headline)
+                    Text("On this iPhone").font(.headline)
                     Spacer()
                     Button("Refresh", systemImage: "arrow.clockwise", action: onRefresh)
+                        .labelStyle(.iconOnly)
                         .disabled(device == nil || isRefreshing)
                         .keyboardShortcut("r", modifiers: [.command])
                         .accessibilityLabel("Refresh installed apps for the selected iPhone")
@@ -58,53 +65,52 @@ struct InstalledAppsView: View {
                 if device != nil {
                     if let source = observation {
                         let observation = source.refreshed(at: timeline.date)
-                        HStack(spacing: 10) {
-                            Text("\(observation.apps.count) app\(observation.apps.count == 1 ? "" : "s")")
-                            Text(observation.label).foregroundStyle(observation.isCurrent ? Color.secondary : Color.orange)
+                        let apps = Self.visibleApps(observation.apps, managedBundleIDs: managedBundleIDs)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("\(Set(observation.apps.map(\.bundleID)).count) of 3 slots · \(observation.label)")
+                                .font(.caption).foregroundStyle(observation.isCurrent ? Color.secondary : Color.orange)
                             Text("Observed \(observation.observedAt.formatted(date: .abbreviated, time: .shortened))")
-                                .foregroundStyle(.secondary)
+                                .font(.caption2).foregroundStyle(.secondary)
                         }
-                        .font(.caption)
-                        .accessibilityElement(children: .combine)
+                        if apps.isEmpty {
+                            Text("No unmanaged apps observed").font(.caption).foregroundStyle(.secondary)
+                        }
                         ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 4) {
-                        ForEach(observation.apps, id: \.bundleID) { app in
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(app.displayName?.isEmpty == false ? app.displayName! : app.bundleID)
-                                    .font(.callout.weight(.medium))
-                                Text(app.bundleID).font(.caption.monospaced()).foregroundStyle(.secondary)
-                                if let version = app.version, !version.isEmpty {
-                                    Text("Version \(version)").font(.caption).foregroundStyle(.secondary)
+                        LazyVStack(alignment: .leading, spacing: 2) {
+                        ForEach(apps, id: \.bundleID) { app in
+                            Button {
+                                selectedBundleID = app.bundleID
+                            } label: {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(app.displayName?.isEmpty == false ? app.displayName! : app.bundleID).lineLimit(1)
+                                    Text(app.bundleID).font(.caption2.monospaced()).foregroundStyle(.secondary).lineLimit(1)
                                 }
-                                if let metadata = app.metadata {
-                                    ForEach(metadata.keys.sorted(), id: \.self) { key in
-                                        if let value = metadata[key], !value.isEmpty {
-                                            Text("\(key): \(value)").font(.caption2).foregroundStyle(.secondary).lineLimit(1)
-                                        }
-                                    }
-                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
                             }
-                            .accessibilityElement(children: .combine)
-                            .padding(.vertical, 2)
+                            .buttonStyle(.plain)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 4)
+                            .background(selectedBundleID == app.bundleID ? Color.accentColor.opacity(0.15) : .clear,
+                                        in: RoundedRectangle(cornerRadius: 5))
                         }
                         }
-                        .padding(.vertical, 2)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                         }
-                        .frame(maxHeight: 150)
+                        .frame(maxHeight: 160)
                     } else if isRefreshing {
                         ProgressView("Reading installed apps…")
                     } else {
-                        Text("No successful observation for this iPhone. Refresh to check its installed apps.")
+                        Text("Unknown inventory · refresh to check installed apps")
                             .font(.callout).foregroundStyle(.secondary)
                     }
-                    Text("Inventory is observed separately from AppShelf installation records.")
-                        .font(.caption).foregroundStyle(.tertiary)
                 } else {
                     Text("Choose a paired iPhone to view its installed apps.")
                         .font(.callout).foregroundStyle(.secondary)
                 }
             }
         }
+        .padding(12)
+        .frame(maxHeight: 300, alignment: .top)
         .accessibilityElement(children: .contain)
         }
     }
