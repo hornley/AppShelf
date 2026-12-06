@@ -126,12 +126,16 @@ final class ProjectLibraryViewModel: ObservableObject {
     func locate(_ project: TrustedProject, at url: URL) async -> TrustedProject? {
         guard requireLoaded() else { return nil }
         let locateRequest = UUID()
+        guard let expectedProject = snapshot.projects.first(where: { $0.id == project.id }) else { return nil }
+        let expectedBookmark = expectedProject.bookmark
+        let expectedKind = expectedProject.kind
+        let cacheWriteRequest = UUID()
         selectionRequests[project.id] = locateRequest
         updateRequests[project.id] = UUID()
         updateFailureOutputs.removeValue(forKey: project.id)
         updateChecks[project.id] = .unknown(nextStep: "Check for Updates to confirm the located project identity.", detail: nil)
         inspectionRequests[project.id] = UUID()
-        inspectionCacheWrites[project.id] = UUID()
+        inspectionCacheWrites[project.id] = cacheWriteRequest
         do {
             let access = url.startAccessingSecurityScopedResource()
             defer { if access { url.stopAccessingSecurityScopedResource() } }
@@ -164,6 +168,11 @@ final class ProjectLibraryViewModel: ObservableObject {
             let updatedSettings = updated.buildSettings
             let updatedTrust = updated.trustedForBuildScripts
             let updatedInstallation = updated.lastInstallation
+            guard !Task.isCancelled,
+                  selectionRequests[project.id] == locateRequest,
+                  inspectionCacheWrites[project.id] == cacheWriteRequest,
+                  let latest = snapshot.projects.first(where: { $0.id == project.id }),
+                  sameBookmark(latest.bookmark, expectedBookmark), latest.kind == expectedKind else { return nil }
             inspections[project.id] = inspection
             try await mutateLatest { snapshot in
                 guard let index = snapshot.projects.firstIndex(where: { $0.id == project.id }) else { return }

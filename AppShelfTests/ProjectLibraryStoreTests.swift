@@ -412,6 +412,39 @@ final class ProjectLibraryStoreTests: XCTestCase {
         XCTAssertEqual(cached?.schemes.first?.bundleIdentifier, "com.example.fresh")
     }
 
+    func testUpdateCheckCacheCannotBeOverwrittenByEarlierLocate() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let projectURL = directory.appendingPathComponent("App.xcodeproj", isDirectory: true)
+        let locatedURL = directory.appendingPathComponent("Located.xcodeproj", isDirectory: true)
+        try FileManager.default.createDirectory(at: projectURL, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: locatedURL, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let project = TrustedProject(name: "App", kind: .xcodeProject,
+                                     bookmark: try ProjectBookmarkAccess.bookmark(for: projectURL),
+                                     buildSettings: ProjectBuildSettings(scheme: "App", configuration: "Debug"))
+        let file = directory.appendingPathComponent("library.json")
+        try await ProjectLibraryStore(fileURL: file).save(LibrarySnapshot(projects: [project]))
+        let inspector = GatedInspectionUpdateRaceInspector()
+        let model = await MainActor.run {
+            ProjectLibraryViewModel(store: ProjectLibraryStore(fileURL: file), inspector: inspector)
+        }
+        await model.load()
+
+        let locate = Task { await model.locate(project, at: locatedURL) }
+        await inspector.waitForOldInspection()
+        let update = await model.checkForUpdates(project)
+        XCTAssertEqual(update.state, .updated(bundleIdentifier: "com.example.fresh"))
+
+        await inspector.releaseOldInspection()
+        let locateResult = await locate.value
+        XCTAssertNil(locateResult)
+
+        let cached = await MainActor.run { model.inspections[project.id] }
+        XCTAssertEqual(cached?.schemes.first?.bundleIdentifier, "com.example.fresh")
+        let current = await MainActor.run { model.projects.first }
+        XCTAssertEqual(current?.bookmark.displayPath, projectURL.path)
+    }
+
     func testLocateDifferentProjectClearsTrustAndInstallationProvenance() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let originalURL = directory.appendingPathComponent("Original.xcodeproj", isDirectory: true)
