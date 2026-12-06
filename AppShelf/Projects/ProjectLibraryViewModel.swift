@@ -50,6 +50,7 @@ final class ProjectLibraryViewModel: ObservableObject {
     private var updateRequests: [UUID: UUID] = [:]
     private var updateFailureOutputs: [UUID: (request: ProjectUpdateCheckRequest, output: CommandOutput?, projectPath: String?)] = [:]
     private var inspectionRequests: [UUID: UUID] = [:]
+    private var inspectionCacheWrites: [UUID: UUID] = [:]
 
     init(store: any LibraryStore = ProjectLibraryStore(), inspector: any ProjectInspector) {
         self.store = store
@@ -130,6 +131,7 @@ final class ProjectLibraryViewModel: ObservableObject {
         updateFailureOutputs.removeValue(forKey: project.id)
         updateChecks[project.id] = .unknown(nextStep: "Check for Updates to confirm the located project identity.", detail: nil)
         inspectionRequests[project.id] = UUID()
+        inspectionCacheWrites[project.id] = UUID()
         do {
             let access = url.startAccessingSecurityScopedResource()
             defer { if access { url.stopAccessingSecurityScopedResource() } }
@@ -185,6 +187,7 @@ final class ProjectLibraryViewModel: ObservableObject {
     func inspection(for project: TrustedProject) async -> ProjectInspection? {
         if let cached = inspections[project.id] { return cached }
         let requestID = UUID()
+        inspectionCacheWrites[project.id] = requestID
         let requestedBookmark = project.bookmark
         let requestedKind = project.kind
         inspectionRequests[project.id] = requestID
@@ -195,6 +198,7 @@ final class ProjectLibraryViewModel: ObservableObject {
             let result = try await inspector.inspect(projectURL: resolved.url, kind: requestedKind)
             guard !Task.isCancelled,
                   inspectionRequests[project.id] == requestID,
+                  inspectionCacheWrites[project.id] == requestID,
                   let current = snapshot.projects.first(where: { $0.id == project.id }),
                   sameBookmark(current.bookmark, requestedBookmark), current.kind == requestedKind else { return nil }
             if resolved.isStale || requestedBookmark.isStale {
@@ -210,6 +214,7 @@ final class ProjectLibraryViewModel: ObservableObject {
             }
             guard !Task.isCancelled,
                   inspectionRequests[project.id] == requestID,
+                  inspectionCacheWrites[project.id] == requestID,
                   let current = snapshot.projects.first(where: { $0.id == project.id }),
                   sameBookmark(current.bookmark, requestedBookmark) || current.bookmark.displayPath == resolved.url.path,
                   current.kind == requestedKind else { return nil }
@@ -234,6 +239,7 @@ final class ProjectLibraryViewModel: ObservableObject {
     func select(scheme: String, configuration: String, for project: TrustedProject) async -> TrustedProject? {
         guard let current = snapshot.projects.first(where: { $0.id == project.id }) else { return nil }
         let requestID = UUID()
+        inspectionCacheWrites[project.id] = requestID
         selectionRequests[project.id] = requestID
         updateRequests[project.id] = UUID()
         updateFailureOutputs.removeValue(forKey: project.id)
@@ -285,6 +291,7 @@ final class ProjectLibraryViewModel: ObservableObject {
         let request = ProjectUpdateCheckRequest(projectID: project.id, bookmark: project.bookmark.data,
                                                scheme: project.buildSettings.scheme, configuration: project.buildSettings.configuration,
                                                generation: requestID)
+        inspectionCacheWrites[project.id] = requestID
         updateRequests[project.id] = requestID
         updateFailureOutputs.removeValue(forKey: project.id)
         updateChecks[project.id] = .checking
@@ -298,6 +305,7 @@ final class ProjectLibraryViewModel: ObservableObject {
             let fresh = try await inspector.inspect(projectURL: resolved.url, kind: project.kind)
             try Task.checkCancellation()
             guard updateRequests[project.id] == requestID,
+                  inspectionCacheWrites[project.id] == requestID,
                   let current = snapshot.projects.first(where: { $0.id == project.id }),
                   current.bookmark.data == request.bookmark,
                   current.buildSettings.scheme == request.scheme,
@@ -309,6 +317,7 @@ final class ProjectLibraryViewModel: ObservableObject {
                 throw ProjectUpdateCheckError.selectionUnavailable
             }
             guard updateRequests[project.id] == requestID,
+                  inspectionCacheWrites[project.id] == requestID,
                   let current = snapshot.projects.first(where: { $0.id == project.id }),
                   current.bookmark.data == request.bookmark,
                   current.buildSettings.scheme == request.scheme,
@@ -320,6 +329,7 @@ final class ProjectLibraryViewModel: ObservableObject {
                 return ProjectUpdateCheckResult(request: request, state: nil)
             }
             guard updateRequests[project.id] == requestID,
+                  inspectionCacheWrites[project.id] == requestID,
                   let current = snapshot.projects.first(where: { $0.id == project.id }),
                   current.bookmark.data == request.bookmark,
                   current.buildSettings.scheme == request.scheme,

@@ -153,7 +153,7 @@ struct LibraryView: View {
 
     private func unmanagedAppDetail(_ app: InstalledApp, now: Date) -> some View {
         let currentInventory = inventory?.refreshed(at: now)
-        VStack(alignment: .leading, spacing: 16) {
+        return VStack(alignment: .leading, spacing: 16) {
             Text(app.displayName?.isEmpty == false ? app.displayName! : app.bundleID).font(.largeTitle.weight(.semibold))
             Text(app.bundleID).font(.system(.body, design: .monospaced)).foregroundStyle(.secondary).textSelection(.enabled)
             Label("Installed app · \(currentInventory?.label ?? "Unknown inventory")", systemImage: "iphone.gen3")
@@ -170,6 +170,10 @@ struct LibraryView: View {
 
     private func openInstalledApp(_ app: InstalledApp) {
         guard let device = deviceModel.selectedDevice, runningProjectID == nil, !recoveryPending else { return }
+        invalidateRecoveryState()
+        operationRequest = nil
+        operationKind = nil
+        operationDevice = nil
         errorStateClear(); runningProjectID = UUID(); activeAction = .open
         let operationID = UUID(); activeOperationID = operationID
         Task {
@@ -333,7 +337,7 @@ struct LibraryView: View {
         .onChange(of: selectedAppBundleID) { _, newValue in
             if newValue != nil { selectedProjectID = nil }
         }
-        .task(id: projectModel.projects.map { "\($0.id)-\($0.bookmark.displayPath)-\($0.bookmark.data.base64EncodedString())-\($0.buildSettings.scheme)-\($0.buildSettings.configuration)" }.joined()) {
+        .task(id: projectModel.projects.map { "\($0.id)-\($0.bookmark.displayPath)-\($0.bookmark.data.base64EncodedString())-\($0.buildSettings.scheme)-\($0.buildSettings.configuration)-\(String(describing: projectModel.updateChecks[$0.id]))-\(String(describing: projectModel.inspections[$0.id]))" }.joined()) {
             var identifiers: [UUID: String] = [:]
             for project in projectModel.projects {
                 let inspectedBundleID = await projectModel.bundleIdentifier(for: project)
@@ -368,7 +372,8 @@ struct LibraryView: View {
     private struct RecoverySheetState: Identifiable { let id = UUID(); let recovery: InstalledAppRecovery }
     private struct AppShelfAlert: Identifiable { let id = UUID(); let title: String; let message: String; let nextStep: String; let logPath: String?; var recoveryOperationID: UUID? = nil }
 
-    static func canConfirmRemoval(recovery: InstalledAppRecovery, selectedDeviceID: String?, pendingRequest: BuildRequest?) -> Bool {
+    static func canConfirmRemoval(recovery: InstalledAppRecovery, selectedDeviceID: String?, pendingRequest: BuildRequest?, operationActive: Bool = false) -> Bool {
+        guard !operationActive else { return false }
         guard selectedDeviceID == recovery.deviceID,
               let pendingRequest else { return false }
         return pendingRequest.operationID == recovery.operationID
@@ -609,9 +614,11 @@ struct LibraryView: View {
     }
 
     private func confirmRemoval() {
-        guard let recovery, let selectedRecoveryBundleID,
+        guard runningProjectID == nil, !recoveryPending,
+              let recovery, let selectedRecoveryBundleID,
               let currentDeviceID = deviceModel.selectedDeviceID,
-              Self.canConfirmRemoval(recovery: recovery.recovery, selectedDeviceID: currentDeviceID, pendingRequest: operationRequest) else {
+              Self.canConfirmRemoval(recovery: recovery.recovery, selectedDeviceID: currentDeviceID,
+                                     pendingRequest: operationRequest, operationActive: runningProjectID != nil || recoveryPending) else {
             invalidateRecoveryState()
             return
         }

@@ -385,6 +385,33 @@ final class ProjectLibraryStoreTests: XCTestCase {
         XCTAssertEqual(bundleAfterOldCompletion, "com.example.new")
     }
 
+    func testUpdateCheckCacheCannotBeOverwrittenByEarlierInspectionLookup() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let projectURL = directory.appendingPathComponent("App.xcodeproj", isDirectory: true)
+        try FileManager.default.createDirectory(at: projectURL, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let project = TrustedProject(name: "App", kind: .xcodeProject,
+                                     bookmark: try ProjectBookmarkAccess.bookmark(for: projectURL),
+                                     buildSettings: ProjectBuildSettings(scheme: "App", configuration: "Debug"))
+        let file = directory.appendingPathComponent("library.json")
+        try await ProjectLibraryStore(fileURL: file).save(LibrarySnapshot(projects: [project]))
+        let inspector = GatedInspectionUpdateRaceInspector()
+        let model = await MainActor.run {
+            ProjectLibraryViewModel(store: ProjectLibraryStore(fileURL: file), inspector: inspector)
+        }
+        await model.load()
+
+        let oldLookup = Task { await model.inspection(for: project) }
+        await inspector.waitForOldInspection()
+        let update = await model.checkForUpdates(project)
+        XCTAssertEqual(update.state, .updated(bundleIdentifier: "com.example.fresh"))
+        await inspector.releaseOldInspection()
+        _ = await oldLookup.value
+
+        let cached = await MainActor.run { model.inspections[project.id] }
+        XCTAssertEqual(cached?.schemes.first?.bundleIdentifier, "com.example.fresh")
+    }
+
     func testLocateDifferentProjectClearsTrustAndInstallationProvenance() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let originalURL = directory.appendingPathComponent("Original.xcodeproj", isDirectory: true)
@@ -636,6 +663,34 @@ private actor GatedInspectionRaceInspector: ProjectInspector {
         }
         return ProjectInspection(schemes: [SchemeInspection(scheme: "NewApp", configurations: ["Debug"],
                                                              developmentTeam: nil, bundleIdentifier: "com.example.new")])
+    }
+
+    func waitForOldInspection() async {
+        if oldContinuation != nil { return }
+        await withCheckedContinuation { waiters.append($0) }
+    }
+
+    func releaseOldInspection() { oldContinuation?.resume(); oldContinuation = nil }
+}
+
+private actor GatedInspectionUpdateRaceInspector: ProjectInspector {
+    private var callCount = 0
+    private var oldContinuation: CheckedContinuation<Void, Never>?
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func inspect(projectURL: URL, kind: ProjectKind) async throws -> ProjectInspection {
+        callCount += 1
+        if callCount == 1 {
+            await withCheckedContinuation { continuation in
+                oldContinuation = continuation
+                waiters.forEach { $0.resume() }
+                waiters.removeAll()
+            }
+            return ProjectInspection(schemes: [SchemeInspection(scheme: "App", configurations: ["Debug"],
+                                                                 developmentTeam: nil, bundleIdentifier: "com.example.stale")])
+        }
+        return ProjectInspection(schemes: [SchemeInspection(scheme: "App", configurations: ["Debug"],
+                                                             developmentTeam: nil, bundleIdentifier: "com.example.fresh")])
     }
 
     func waitForOldInspection() async {

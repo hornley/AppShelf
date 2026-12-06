@@ -166,6 +166,8 @@ final class InstalledAppsViewTests: XCTestCase {
         sameOperationRequest.operationID = recoveryOperationID
         XCTAssertTrue(LibraryView.canConfirmRemoval(recovery: recovery, selectedDeviceID: selectedDeviceID,
                                                     pendingRequest: sameOperationRequest))
+        XCTAssertFalse(LibraryView.canConfirmRemoval(recovery: recovery, selectedDeviceID: selectedDeviceID,
+                                                     pendingRequest: sameOperationRequest, operationActive: true))
     }
 
     func testInventoryHidesManagedProjectsAndDuplicateBundleIDs() {
