@@ -42,12 +42,38 @@ final class OperationErrorTests: XCTestCase {
         XCTAssertFalse(genericLimitWording.canStartInstalledAppRecovery(for: .renewAndInstall))
     }
 
+    func testProcessFailurePreservesExplicitFreeAccountAppLimitSemantics() {
+        let output = CommandOutput(stdout: "", stderr: "Maximum number of apps for free development has been reached", terminationStatus: 65)
+        let failure = OperationError.processFailure(category: .build, logCategory: .build,
+            diagnostic: output.stderr, output: output, summary: .xcodebuild)
+        XCTAssertEqual(failure.category, .freeAccountAppLimit)
+        XCTAssertEqual(failure.failureLogCategory, .freeAccountAppLimit)
+        XCTAssertTrue(failure.canStartInstalledAppRecovery(for: .buildAndInstall))
+        XCTAssertTrue(failure.canStartInstalledAppRecovery(for: .renewAndInstall))
+        XCTAssertTrue(failure.localizedDescription.contains("free-account app limit"))
+        XCTAssertTrue(failure.nextStep.contains("Review the iPhone’s installed apps"))
+
+        let incidentalInventory = OperationError.processFailure(category: .inventory, logCategory: .inventory,
+            diagnostic: output.stderr, output: output, summary: .devicectlDeviceInfoApps)
+        XCTAssertEqual(incidentalInventory.category, .inventory)
+        XCTAssertEqual(incidentalInventory.failureLogCategory, .inventory)
+        XCTAssertFalse(incidentalInventory.canStartInstalledAppRecovery(for: .buildAndInstall))
+    }
+
     func testAbsentDiagnosticsAreRepresentedWithoutAddingDetailsToAlert() {
         let failure = OperationError.deviceUnavailable
         XCTAssertNil(failure.diagnostic)
         XCTAssertFalse(failure.localizedDescription.contains("nil"))
         XCTAssertEqual(OperationError.buildFailed("").diagnostic, nil)
         XCTAssertEqual(OperationError.buildFailed("fixture output").diagnostic, "fixture output")
+    }
+
+    func testFailureLogCategoriesPreserveOperationErrorMeaning() {
+        XCTAssertEqual(OperationError.inventoryFailed("runner failed").failureLogCategory, .inventory)
+        XCTAssertEqual(OperationError.removalFailed("runner failed").failureLogCategory, .removal)
+        XCTAssertEqual(OperationError.signingFailed("signing failed").failureLogCategory, .signing)
+        XCTAssertEqual(OperationError.installFailed("install failed").failureLogCategory, .install)
+        XCTAssertEqual(XcodeProjectInspectionError.noEligibleScheme().failureLogCategory, .projectInspection)
     }
 
     func testFailureLogKeepsActionableDiagnosticsButRedactsSecretsAndProfileData() throws {

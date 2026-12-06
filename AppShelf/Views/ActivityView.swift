@@ -8,9 +8,7 @@ struct ActivityView: View {
     let onRevealLog: () -> Void
     let onDismissError: () -> Void
     let onReviewInstalledApps: () -> Void
-    let onRetryInstallation: () -> Void
     let canReviewInstalledApps: Bool
-    let canRetryInstallation: Bool
     let recoveryBusy: Bool
     let recoveryBusyMessage: String
     let onCancelRecovery: () -> Void
@@ -50,7 +48,6 @@ struct ActivityView: View {
                 }
             }
             if canReviewInstalledApps { Button("Review Installed Apps", systemImage: "square.grid.2x2", action: onReviewInstalledApps) }
-            if canRetryInstallation { Button("Retry Installation", systemImage: "arrow.clockwise", action: onRetryInstallation).buttonStyle(.borderedProminent) }
             if let error {
                 Label(error, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange).font(.callout)
             }

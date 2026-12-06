@@ -8,6 +8,9 @@ final class DevicePickerViewModel: ObservableObject {
     @Published private(set) var isRefreshing = false
     @Published private(set) var refreshError: String?
     @Published private(set) var refreshErrorAt: Date?
+    private(set) var refreshFailureCommandSummary: FailureCommandSummary?
+    private(set) var refreshFailureCommandOutput: CommandOutput?
+    private(set) var refreshFailureSensitivePaths: [String] = []
 
     private let service: any DeviceService
 
@@ -42,10 +45,18 @@ final class DevicePickerViewModel: ObservableObject {
             }
             refreshError = nil
             refreshErrorAt = nil
+            refreshFailureCommandSummary = nil
+            refreshFailureCommandOutput = nil
+            refreshFailureSensitivePaths = []
         } catch {
+            if error is CancellationError { return }
             // Keep the last observations and timestamp; the view labels them as stale.
             refreshError = error.localizedDescription
             refreshErrorAt = now
+            let commandFailure = error as? DeviceServiceCommandFailure
+            refreshFailureCommandSummary = commandFailure?.summary
+            refreshFailureCommandOutput = commandFailure?.output
+            refreshFailureSensitivePaths = commandFailure?.sensitivePaths ?? []
         }
     }
 }

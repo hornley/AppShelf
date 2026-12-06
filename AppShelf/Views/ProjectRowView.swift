@@ -50,6 +50,9 @@ struct ProjectRowView: View {
                     TimelineView(.periodic(from: .now, by: 10)) { timeline in
                         Text(installedStatus(at: timeline.date)).font(.callout)
                     }
+                    if case .unknown(let nextStep, _) = projectModel.updateChecks[project.id] {
+                        Text(nextStep).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                    }
                 }
                 Divider().frame(height: 28)
                 TimelineView(.periodic(from: .now, by: 30)) { timeline in
@@ -154,11 +157,17 @@ struct ProjectRowView: View {
     }
 
     private var bundleIdentityRequestID: String {
-        "\(project.id.uuidString)|\(project.buildSettings.scheme)|\(project.buildSettings.configuration)|\(project.bookmark.displayPath)"
+        "\(project.id.uuidString)|\(project.buildSettings.scheme)|\(project.buildSettings.configuration)|\(project.bookmark.displayPath)|\(String(describing: projectModel.updateChecks[project.id]))"
     }
 
     private func installedStatus(at now: Date) -> String {
-        switch appObservation?.status(for: bundleIdentifier, selectedDeviceID: device?.id, now: now) ?? .unknown {
+        let identifier: String?
+        if let state = projectModel.updateChecks[project.id] {
+            identifier = state.bundleIdentifier
+        } else {
+            identifier = bundleIdentifier
+        }
+        switch appObservation?.status(for: identifier, selectedDeviceID: device?.id, now: now) ?? .unknown {
         case .installedObserved: return "Installed (observed)"
         case .absentObserved: return "Not installed (observed)"
         case .lastObservedInstalled: return "Last observed installed"

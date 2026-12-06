@@ -69,6 +69,29 @@ private actor AsyncGate {
     }
 }
 
+private actor BuilderCommandFixture: CommandRunning {
+    private var outputs: [CommandOutput]
+    private let startupFailureAt: Int?
+    private let startupFailureDiagnostic: String
+    private var calls = 0
+
+    init(outputs: [CommandOutput], startupFailureAt: Int? = nil,
+         startupFailureDiagnostic: String = "Unable to start xcodebuild") {
+        self.outputs = outputs
+        self.startupFailureAt = startupFailureAt
+        self.startupFailureDiagnostic = startupFailureDiagnostic
+    }
+
+    func run(_ request: CommandRequest) async throws -> CommandOutput {
+        calls += 1
+        if calls == startupFailureAt {
+            throw NSError(domain: "FixtureProcess", code: 1,
+                          userInfo: [NSLocalizedDescriptionKey: startupFailureDiagnostic])
+        }
+        return outputs.removeFirst()
+    }
+}
+
 private actor FakeDevices: DeviceService {
     var apps: [DeviceApp] = []
     var installs = 0
@@ -84,6 +107,9 @@ private actor FakeDevices: DeviceService {
     var deviceIDs = [testDevice.id]
     var discoverySequence: [[DeviceSelection]] = []
     var discoveryIndex = 0
+    var discoveryFailureDetail: String?
+    var installCommandFailure: DeviceServiceCommandFailure?
+    var installFailureDetail = "install failed"
     var discoveryGate: AsyncGate?
     var queryGates: [Int: AsyncGate] = [:]
     var firstQueryAssertion: (@Sendable () async -> Bool)?
@@ -94,12 +120,18 @@ private actor FakeDevices: DeviceService {
         querySequence = queries; queryFailures = failing; removalFailure = removeFails; self.deviceIDs = deviceIDs
     }
     func configureDiscoveries(_ values: [[DeviceSelection]]) { discoverySequence = values; discoveryIndex = 0 }
+    func configureDiscoveryFailure(_ detail: String?) { discoveryFailureDetail = detail }
+    func configureInstallCommandFailure(_ failure: DeviceServiceCommandFailure?) { installCommandFailure = failure }
+    func configureInstallFailureDetail(_ detail: String) { installFailureDetail = detail }
     func suspendDiscovery(on gate: AsyncGate) { discoveryGate = gate }
     func suspendQuery(_ index: Int, on gate: AsyncGate) { queryGates[index] = gate }
     func assertOnFirstQuery(_ assertion: @escaping @Sendable () async -> Bool) { firstQueryAssertion = assertion }
     func firstQueryPassedAssertion() -> Bool? { firstQueryAssertionPassed }
     func discoverPairedDevices() async throws -> [DeviceSelection] {
         events.append("discover")
+        if let discoveryFailureDetail {
+            throw NSError(domain: "fixture", code: 4, userInfo: [NSLocalizedDescriptionKey: discoveryFailureDetail])
+        }
         discoveryIndex += 1
         if let discoveryGate { await discoveryGate.suspend(); self.discoveryGate = nil }
         if discoveryIndex <= discoverySequence.count { return discoverySequence[discoveryIndex - 1] }
@@ -117,7 +149,10 @@ private actor FakeDevices: DeviceService {
     func install(appURL: URL, deviceID: String) async throws {
         events.append("install:\(deviceID)")
         installs += 1
-        if failInstall { throw NSError(domain: "fixture", code: 1, userInfo: [NSLocalizedDescriptionKey: "install failed"]) }
+        if failInstall {
+            if let installCommandFailure { throw installCommandFailure }
+            throw NSError(domain: "fixture", code: 1, userInfo: [NSLocalizedDescriptionKey: installFailureDetail])
+        }
         apps = [DeviceApp(bundleID: mismatchIdentity ? "other.app" : "example.app", version: "1")]
     }
     func launch(bundleID: String, deviceID: String) async throws { launches += 1; events.append("launch") }
@@ -133,15 +168,33 @@ private final class FakeBuilder: AppBuilding, @unchecked Sendable {
     let fail: Bool
     let hold: Bool
     let failureDetail: String
+    let processBackedFailure: Bool
+    let startupFailure: Bool
+    let productURL: URL
     private let lock = NSLock()
     private var builds = 0
-    init(fail: Bool, hold: Bool, failureDetail: String = "fixture build failure") { self.fail = fail; self.hold = hold; self.failureDetail = failureDetail }
+    init(fail: Bool, hold: Bool, failureDetail: String = "fixture build failure", processBackedFailure: Bool = false,
+         startupFailure: Bool = false, productURL: URL = URL(fileURLWithPath: "/tmp/App with space.app")) {
+        self.fail = fail; self.hold = hold; self.failureDetail = failureDetail
+        self.processBackedFailure = processBackedFailure; self.startupFailure = startupFailure; self.productURL = productURL
+    }
     var buildCount: Int { lock.withLock { builds } }
     func build(_ request: BuildRequest) async throws -> BuildOutput {
         lock.withLock { builds += 1 }
         if hold { try await Task.sleep(for: .seconds(30)) }
-        if fail { throw OperationError.buildFailed(failureDetail) }
-        return BuildOutput(appURL: URL(fileURLWithPath: "/tmp/App with space.app"), stdout: "", stderr: "")
+        if startupFailure {
+            throw NSError(domain: "FixtureProcessBuilder", code: 1,
+                          userInfo: [NSLocalizedDescriptionKey: failureDetail])
+        }
+        if fail {
+            if processBackedFailure {
+                let output = CommandOutput(stdout: "", stderr: failureDetail, terminationStatus: 65)
+                throw OperationError.processFailure(category: .build, logCategory: .build, diagnostic: failureDetail,
+                                                     output: output, summary: .xcodebuild)
+            }
+            throw OperationError.buildFailed(failureDetail)
+        }
+        return BuildOutput(appURL: productURL, stdout: "", stderr: "")
     }
 }
 
@@ -151,7 +204,147 @@ private struct FakeArtifactInspector: ArtifactInspector {
     }
 }
 
+private struct FailingArtifactInspector: ArtifactInspector {
+    var diagnostic: String
+    func inspect(appURL: URL) async throws -> SignedArtifact { throw NSError(domain: "FixtureArtifact", code: 1,
+        userInfo: [NSLocalizedDescriptionKey: diagnostic]) }
+}
+
 final class BuildCoordinatorTests: XCTestCase {
+    func testRealBuilderBuildFailureRedactsReportedProductDirectoryAndRetainsProcessContext() async throws {
+        let productDirectory = "/tmp/fixture-private-products-\(UUID().uuidString)"
+        let appFile = "\(productDirectory)/Fixture.app/Contents/Private.txt"
+        let prefix = String(repeating: "x", count: 1_970) + " error writing "
+        let diagnostic = prefix + appFile
+        let settings = #"[{"buildSettings":{"PRODUCT_TYPE":"com.apple.product-type.application","SUPPORTED_PLATFORMS":"iphoneos","FULL_PRODUCT_NAME":"Fixture.app","TARGET_BUILD_DIR":"\#(productDirectory)"}}]"#
+        let runner = BuilderCommandFixture(outputs: [
+            CommandOutput(stdout: settings, stderr: "", terminationStatus: 0),
+            CommandOutput(stdout: "", stderr: diagnostic, terminationStatus: 65)
+        ])
+        let (coordinator, _, request, library) = try setup(builder: XcodeAppBuilder(commandRunner: runner))
+
+        do {
+            _ = try await coordinator.run(request, device: testDevice, progress: { _, _ in })
+            XCTFail("Expected build failure")
+        } catch { }
+
+        let snapshot = try await library.load()
+        let logPath = try XCTUnwrap(snapshot.lastOperation?.failureLogPath)
+        let log = try String(contentsOfFile: logPath, encoding: .utf8)
+        XCTAssertTrue(log.contains("[redacted path]"))
+        XCTAssertFalse(log.contains(productDirectory))
+        XCTAssertFalse(log.contains("fixture-private-products-"))
+        XCTAssertFalse(log.contains("Fixture.app/Contents/Private.txt"))
+        XCTAssertTrue(log.contains("Command: xcodebuild"))
+        XCTAssertTrue(log.contains("Exit status: 65"))
+    }
+
+    func testRealBuilderStartupFailureAfterSettingsRedactsProductDirectoryWithoutFabricatedProcessContext() async throws {
+        let productDirectory = "/tmp/fixture-startup-products-\(UUID().uuidString)"
+        let diagnostic = "Unable to start xcodebuild while preparing \(productDirectory)/Fixture.app"
+        let settings = #"[{"buildSettings":{"PRODUCT_TYPE":"com.apple.product-type.application","SUPPORTED_PLATFORMS":"iphoneos","FULL_PRODUCT_NAME":"Fixture.app","TARGET_BUILD_DIR":"\#(productDirectory)"}}]"#
+        let runner = BuilderCommandFixture(outputs: [CommandOutput(stdout: settings, stderr: "", terminationStatus: 0)],
+                                           startupFailureAt: 2,
+                                           startupFailureDiagnostic: diagnostic)
+        let (coordinator, _, request, library) = try setup(builder: XcodeAppBuilder(commandRunner: runner))
+
+        do {
+            _ = try await coordinator.run(request, device: testDevice, progress: { _, _ in })
+            XCTFail("Expected builder startup failure")
+        } catch { }
+
+        let snapshot = try await library.load()
+        let logPath = try XCTUnwrap(snapshot.lastOperation?.failureLogPath)
+        let log = try String(contentsOfFile: logPath, encoding: .utf8)
+        XCTAssertTrue(log.contains("Unable to start xcodebuild while preparing [redacted path]/Fixture.app"))
+        XCTAssertFalse(log.contains(productDirectory))
+        XCTAssertFalse(log.contains("fixture-startup-products-"))
+        XCTAssertTrue(log.contains("Command: unavailable"))
+        XCTAssertTrue(log.contains("Exit status: unavailable"))
+        XCTAssertFalse(log.contains("stderr (tail):"))
+        XCTAssertFalse(log.contains("stdout (tail):"))
+    }
+
+    func testArtifactFailureRedactsCustomProductDirectoryOutsideHomeAndDerivedData() async throws {
+        let productDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("external-products-\(UUID().uuidString)", isDirectory: true)
+        let productURL = productDirectory.appendingPathComponent("Fixture.app")
+        let diagnostic = "Could not inspect \(productDirectory.path)/Symbols/Private.dSYM"
+        let builder = FakeBuilder(fail: false, hold: false, productURL: productURL)
+        let (coordinator, _, request, library) = try setup(builder: builder,
+            artifactInspector: FailingArtifactInspector(diagnostic: diagnostic))
+        do { _ = try await coordinator.run(request, device: testDevice, progress: { _, _ in }); XCTFail("Expected failure") }
+        catch { }
+        let snapshot = try await library.load()
+        let logPath = try XCTUnwrap(snapshot.lastOperation?.failureLogPath)
+        let log = try String(contentsOfFile: logPath, encoding: .utf8)
+        XCTAssertFalse(log.contains(productDirectory.path))
+        XCTAssertTrue(log.contains("Could not inspect [redacted path]/Symbols/Private.dSYM"))
+    }
+
+    func testBuildProcessFailureRedactsExternalSourcePathAcrossDiagnosticBoundary() async throws {
+        let sourceDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("external-source-\(UUID().uuidString)", isDirectory: true)
+        let sourcePath = sourceDirectory.appendingPathComponent("Sources/Private.swift").path
+        let fillerCount = 1_970
+        let diagnosticPrefix = String(repeating: "x", count: fillerCount) + " compiling "
+        let diagnostic = diagnosticPrefix + sourcePath
+        let truncatedSourcePathPrefix = String(sourcePath.prefix(2_000 - diagnosticPrefix.count))
+        let (coordinator, _, request, library) = try setup(builder: FakeBuilder(fail: true, hold: false,
+            failureDetail: diagnostic, processBackedFailure: true))
+        do { _ = try await coordinator.run(request, device: testDevice, progress: { _, _ in }); XCTFail("Expected build failure") }
+        catch { }
+        let snapshot = try await library.load()
+        let logPath = try XCTUnwrap(snapshot.lastOperation?.failureLogPath)
+        let log = try String(contentsOfFile: logPath, encoding: .utf8)
+        XCTAssertFalse(log.contains(sourcePath))
+        XCTAssertFalse(log.contains(truncatedSourcePathPrefix))
+        XCTAssertFalse(log.contains(sourceDirectory.path))
+        XCTAssertFalse(log.contains("external-source-"))
+        XCTAssertTrue(log.contains("Command: xcodebuild"))
+        XCTAssertTrue(log.contains("Exit status: 65"))
+    }
+
+    func testInstallFailureRedactsCustomProductDirectoryOutsideHomeAndDerivedData() async throws {
+        let productDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("custom-install-products-\(UUID().uuidString)", isDirectory: true)
+        let productURL = productDirectory.appendingPathComponent("Fixture.app")
+        let diagnostic = "Install failed while reading \(productDirectory.path)/Symbols/Private.dSYM"
+        let (coordinator, devices, request, library) = try setup(builder: FakeBuilder(fail: false, hold: false,
+            productURL: productURL), failInstall: true)
+        await devices.configureInstallFailureDetail(diagnostic)
+        do { _ = try await coordinator.run(request, device: testDevice, progress: { _, _ in }); XCTFail("Expected install failure") }
+        catch { }
+        let snapshot = try await library.load()
+        let logPath = try XCTUnwrap(snapshot.lastOperation?.failureLogPath)
+        let log = try String(contentsOfFile: logPath, encoding: .utf8)
+        XCTAssertFalse(log.contains(productDirectory.path))
+        XCTAssertTrue(log.contains("Install failed while reading [redacted path]/Symbols/Private.dSYM"))
+        XCTAssertTrue(log.contains("Command: unavailable"))
+        XCTAssertTrue(log.contains("Exit status: unavailable"))
+    }
+
+    func testBuilderStartupFailureLogsUnavailableCommandWithoutFabricatedOutput() async throws {
+        let (coordinator, _, request, library) = try setup(builder: FakeBuilder(fail: false, hold: false,
+            failureDetail: "Unable to start xcodebuild; see \(FileManager.default.temporaryDirectory.path)/Sources/App.swift",
+            startupFailure: true))
+        do {
+            _ = try await coordinator.run(request, device: testDevice, progress: { _, _ in })
+            XCTFail("Expected builder startup failure")
+        } catch { }
+
+        let snapshot = try await library.load()
+        let path = try XCTUnwrap(snapshot.lastOperation?.failureLogPath)
+        let log = try String(contentsOfFile: path, encoding: .utf8)
+        XCTAssertTrue(log.contains("Error category: build"))
+        XCTAssertTrue(log.contains("Command: unavailable"))
+        XCTAssertTrue(log.contains("Exit status: unavailable"))
+        XCTAssertFalse(log.contains("stderr (tail):"))
+        XCTAssertFalse(log.contains("stdout (tail):"))
+        XCTAssertFalse(log.contains(request.projectURL.path))
+        XCTAssertFalse(log.contains(request.projectURL.deletingLastPathComponent().appendingPathComponent("Sources/App.swift").path))
+    }
+
     func testBuildFailureDoesNotInstall() async throws {
         let (coordinator, devices, request, _) = try setup(builder: FakeBuilder(fail: true, hold: false))
         do { _ = try await coordinator.run(request, device: testDevice, progress: { _, _ in }); XCTFail("Expected failure") }
@@ -183,10 +376,68 @@ final class BuildCoordinatorTests: XCTestCase {
     }
 
     func testInstallFailureDoesNotLaunch() async throws {
-        let (coordinator, devices, request, _) = try setup(builder: FakeBuilder(fail: false, hold: false), failInstall: true)
+        let (coordinator, devices, request, library) = try setup(builder: FakeBuilder(fail: false, hold: false), failInstall: true)
         do { _ = try await coordinator.run(request, device: testDevice, progress: { _, _ in }); XCTFail("Expected failure") } catch { }
         let counts = await devices.counts()
         XCTAssertEqual(counts.0, 1); XCTAssertEqual(counts.1, 0); XCTAssertEqual(counts.2, 0)
+        let snapshot = try await library.load()
+        let logPath = try XCTUnwrap(snapshot.lastOperation?.failureLogPath)
+        let log = try String(contentsOfFile: logPath, encoding: .utf8)
+        XCTAssertTrue(log.contains("Command: unavailable"))
+        XCTAssertTrue(log.contains("Exit status: unavailable"))
+    }
+
+    func testTypedInstallCommandFailureKeepsCommandSummaryOutputAndStatus() async throws {
+        let (coordinator, devices, request, library) = try setup(builder: FakeBuilder(fail: false, hold: false), failInstall: true)
+        await devices.configureInstallCommandFailure(DeviceServiceCommandFailure(
+            diagnostic: "Install command was rejected", output: CommandOutput(stdout: "", stderr: "typed install output", terminationStatus: 73),
+            summary: .devicectlDeviceInstallApp, category: .install))
+        do { _ = try await coordinator.run(request, device: testDevice, progress: { _, _ in }); XCTFail("Expected typed install failure") }
+        catch { }
+        let snapshot = try await library.load()
+        let logPath = try XCTUnwrap(snapshot.lastOperation?.failureLogPath)
+        let log = try String(contentsOfFile: logPath, encoding: .utf8)
+        XCTAssertTrue(log.contains("Command: xcrun devicectl device install app"))
+        XCTAssertTrue(log.contains("Exit status: 73"))
+        XCTAssertTrue(log.contains("typed install output"))
+    }
+
+    func testTypedInstallFailureRedactsExternalProductPathAcrossLineLimit() async throws {
+        let productDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("external-custom-products-\(UUID().uuidString)", isDirectory: true)
+        let productPath = productDirectory.path
+        let productURL = productDirectory.appendingPathComponent("Fixture.app")
+        let prefix = String(repeating: "x", count: 1980)
+        let diagnostic = "\(prefix)\(productPath)/Symbols/Private.dSYM: Install command was rejected"
+        let commandOutput = CommandOutput(stdout: "", stderr: diagnostic, terminationStatus: 73)
+        let (coordinator, devices, request, library) = try setup(
+            builder: FakeBuilder(fail: false, hold: false, productURL: productURL), failInstall: true)
+        await devices.configureInstallCommandFailure(DeviceServiceCommandFailure(
+            diagnostic: diagnostic, output: commandOutput, summary: .devicectlDeviceInstallApp, category: .install))
+        do { _ = try await coordinator.run(request, device: testDevice, progress: { _, _ in }); XCTFail("Expected typed install failure") }
+        catch { }
+        let snapshot = try await library.load()
+        let logPath = try XCTUnwrap(snapshot.lastOperation?.failureLogPath)
+        let log = try String(contentsOfFile: logPath, encoding: .utf8)
+        XCTAssertTrue(log.contains("Command: xcrun devicectl device install app"))
+        XCTAssertTrue(log.contains("Exit status: 73"))
+        XCTAssertTrue(log.contains("[redacted path]"))
+        XCTAssertFalse(log.contains(productPath))
+        XCTAssertFalse(log.contains(productDirectory.lastPathComponent))
+        XCTAssertFalse(log.contains("external-custom-products-"))
+    }
+
+    func testGenericDiscoveryFailureLogsUnavailableCommand() async throws {
+        let (coordinator, devices, request, library) = try setup(builder: FakeBuilder(fail: false, hold: false))
+        await devices.configureDiscoveryFailure("discovery fixture failed")
+        do { _ = try await coordinator.run(request, device: testDevice, progress: { _, _ in }); XCTFail("Expected discovery failure") }
+        catch { }
+        let snapshot = try await library.load()
+        let logPath = try XCTUnwrap(snapshot.lastOperation?.failureLogPath)
+        let log = try String(contentsOfFile: logPath, encoding: .utf8)
+        XCTAssertTrue(log.contains("Error category: operationFailure"))
+        XCTAssertTrue(log.contains("Command: unavailable"))
+        XCTAssertTrue(log.contains("Exit status: unavailable"))
     }
 
     func testIdentityMismatchDoesNotSaveProvenanceOrLaunch() async throws {
@@ -267,11 +518,60 @@ final class BuildCoordinatorTests: XCTestCase {
         let recovery = await coordinator.recovery(for: request.operationID)
         let snapshot = try await library.load()
         let events = await devices.recordedEvents()
+        let logPath = try XCTUnwrap(snapshot.lastOperation?.failureLogPath)
+        let log = try String(contentsOfFile: logPath, encoding: .utf8)
         XCTAssertEqual(recovery?.apps.map(\.bundleID), ["com.example.fixture"])
         XCTAssertEqual(snapshot.lastOperation?.stage, .failed)
+        XCTAssertTrue(log.contains("Operation kind: buildAndInstall"))
+        XCTAssertTrue(log.contains("Error category: freeAccountAppLimit"))
+        XCTAssertTrue(log.contains("Device name: Fixture iPhone"))
+        XCTAssertTrue(log.contains("Device identifier: device-id"))
+        XCTAssertTrue(log.contains("Command: unavailable"))
+        XCTAssertFalse(log.contains(request.projectURL.path))
+        XCTAssertFalse(log.contains("-project"))
         XCTAssertEqual(events.suffix(1).first, "query:\(testDevice.id):1")
         let firstQueryAssertionPassed = await devices.firstQueryPassedAssertion()
         XCTAssertEqual(firstQueryAssertionPassed, true)
+    }
+
+    func testProcessBackedFreeAccountLimitExposesRecoveryAndLogsSpecializedCategory() async throws {
+        let diagnostic = "Maximum number of apps for free development has been reached"
+        let (coordinator, devices, request, library) = try setup(builder: FakeBuilder(fail: true, hold: false,
+            failureDetail: diagnostic, processBackedFailure: true))
+        await devices.configure(queries: [[DeviceApp(bundleID: "com.example.fixture")]])
+        do {
+            _ = try await coordinator.run(request, operationKind: .buildAndInstall, device: testDevice) { _, _ in }
+            XCTFail("Expected the process-backed build failure")
+        } catch { }
+        let recovery = await coordinator.recovery(for: request.operationID)
+        let snapshot = try await library.load()
+        let logPath = try XCTUnwrap(snapshot.lastOperation?.failureLogPath)
+        let log = try String(contentsOfFile: logPath, encoding: .utf8)
+        XCTAssertEqual(recovery?.apps.map(\.bundleID), ["com.example.fixture"])
+        XCTAssertTrue(log.contains("Error category: freeAccountAppLimit"))
+        XCTAssertTrue(log.contains("Command: xcodebuild"))
+        XCTAssertTrue(log.contains(diagnostic))
+    }
+
+    func testPostInstallInventoryVerificationFailureLogsInventoryCommandContext() async throws {
+        let (coordinator, devices, request, library) = try setup(builder: FakeBuilder(fail: false, hold: false))
+        await devices.configure(queries: [], failing: [1])
+        do {
+            _ = try await coordinator.run(request, operationKind: .buildAndInstall, device: testDevice) { _, _ in }
+            XCTFail("Expected post-install inventory verification to fail")
+        } catch { }
+        let snapshot = try await library.load()
+        let path = try XCTUnwrap(snapshot.lastOperation?.failureLogPath)
+        let log = try String(contentsOfFile: path, encoding: .utf8)
+        XCTAssertTrue(log.contains("Operation kind: buildAndInstall"))
+        XCTAssertTrue(log.contains("Stage: verifyingInstallation"))
+        XCTAssertTrue(log.contains("Error category: inventory"))
+        XCTAssertTrue(log.contains("Device name: Fixture iPhone"))
+        XCTAssertTrue(log.contains("Device identifier: device-id"))
+        XCTAssertTrue(log.contains("Command: unavailable"))
+        XCTAssertTrue(log.contains("Exit status: unavailable"))
+        XCTAssertFalse(log.contains(request.projectURL.path))
+        XCTAssertFalse(log.contains("-project"))
     }
 
     func testFailedOperationPersistenceExposesNoRecoveryAndDoesNotQueryInventory() async throws {
@@ -382,7 +682,10 @@ final class BuildCoordinatorTests: XCTestCase {
         do { _ = try await coordinator.run(request, operationKind: .buildAndInstall, device: testDevice) { _, _ in }; XCTFail() } catch { }
         do { _ = try await coordinator.confirmRemoval(operationID: request.operationID, currentDeviceID: testDevice.id,
             bundleID: app.bundleID, confirmed: true); XCTFail("Expected second inventory query failure") }
-        catch { XCTAssertTrue(error is OperationError) }
+        catch let failure as InstalledAppRecoveryFailure {
+            XCTAssertEqual(failure.stage, .beforeRemoval)
+            XCTAssertEqual((failure.underlying as? OperationError)?.category, .inventory)
+        }
         let events = await devices.recordedEvents()
         let retryAvailable = await coordinator.retryIsAvailable(for: request.operationID)
         XCTAssertFalse(events.contains { $0.hasPrefix("remove:") })
@@ -402,6 +705,12 @@ final class BuildCoordinatorTests: XCTestCase {
         await devices.configure(queries: [[selected, other], [selected, other], [other]])
         await devices.configureDiscoveries([[refreshedDevice]])
         do { _ = try await coordinator.run(request, operationKind: .renewAndInstall, device: refreshedDevice) { _, _ in }; XCTFail() } catch { }
+        let renewalSnapshot = try await library.load()
+        let renewalLogPath = try XCTUnwrap(renewalSnapshot.lastOperation?.failureLogPath)
+        let renewalLog = try String(contentsOfFile: renewalLogPath, encoding: .utf8)
+        XCTAssertTrue(renewalLog.contains("Operation kind: renewAndInstall"))
+        XCTAssertTrue(renewalLog.contains("Error category: freeAccountAppLimit"))
+        XCTAssertTrue(renewalLog.contains("Command: unavailable"))
         do {
             _ = try await coordinator.confirmRemoval(operationID: request.operationID, currentDeviceID: refreshedDevice.id,
                 bundleID: selected.bundleID, confirmed: false)
@@ -442,7 +751,12 @@ final class BuildCoordinatorTests: XCTestCase {
             do { _ = try await coordinator.run(request, operationKind: .buildAndInstall, device: testDevice) { _, _ in }; XCTFail() } catch { }
             do { _ = try await coordinator.confirmRemoval(operationID: request.operationID, currentDeviceID: testDevice.id,
                 bundleID: bundle, confirmed: true); XCTFail() }
-            catch { XCTAssertEqual(error as? InstalledAppRecoveryError, expected) }
+            catch {
+                let recoveryFailure = error as? InstalledAppRecoveryFailure
+                if let recoveryFailure { XCTAssertEqual(recoveryFailure.stage, .beforeRemoval) }
+                let underlying = recoveryFailure?.underlying as? InstalledAppRecoveryError ?? error as? InstalledAppRecoveryError
+                XCTAssertEqual(underlying, expected)
+            }
             let removalEvents = await devices.recordedEvents()
             XCTAssertFalse(removalEvents.contains { $0.hasPrefix("remove:") })
         }
@@ -461,10 +775,26 @@ final class BuildCoordinatorTests: XCTestCase {
             do { _ = try await coordinator.run(request, operationKind: .buildAndInstall, device: testDevice) { _, _ in }; XCTFail() } catch { }
             do { _ = try await coordinator.confirmRemoval(operationID: request.operationID, currentDeviceID: testDevice.id,
                 bundleID: "com.example.fixture", confirmed: true); XCTFail("Invalid device state must stop removal") }
-            catch { XCTAssertEqual(error as? InstalledAppRecoveryError, .deviceChanged) }
+            catch let failure as InstalledAppRecoveryFailure {
+                XCTAssertEqual(failure.stage, .beforeRemoval)
+                XCTAssertEqual(failure.underlying as? InstalledAppRecoveryError, .deviceChanged)
+            }
             let events = await devices.recordedEvents()
             XCTAssertFalse(events.contains { $0.hasPrefix("remove:") })
         }
+
+        let unknownLock = DeviceSelection(id: testDevice.id, name: "Fixture", platform: "iOS", pairingState: "paired",
+            lastObservation: DeviceObservation(observedAt: Date(), connectionState: .connected, transport: "USB", isLocked: nil))
+        let (unknownLockCoordinator, unknownLockDevices, unknownLockRequest, _) = try setup(builder: FakeBuilder(fail: true, hold: false,
+            failureDetail: "Maximum number of apps for free development has been reached"))
+        let unknownLockApp = DeviceApp(bundleID: "com.example.fixture")
+        await unknownLockDevices.configure(queries: [[unknownLockApp], [unknownLockApp], []])
+        await unknownLockDevices.configureDiscoveries([[testDevice], [unknownLock]])
+        do { _ = try await unknownLockCoordinator.run(unknownLockRequest, operationKind: .buildAndInstall, device: testDevice) { _, _ in }; XCTFail() } catch { }
+        _ = try await unknownLockCoordinator.confirmRemoval(operationID: unknownLockRequest.operationID, currentDeviceID: testDevice.id,
+            bundleID: unknownLockApp.bundleID, confirmed: true)
+        let unknownLockRetryAvailable = await unknownLockCoordinator.retryIsAvailable(for: unknownLockRequest.operationID)
+        XCTAssertTrue(unknownLockRetryAvailable)
 
         let (coordinator, devices, request, _) = try setup(builder: FakeBuilder(fail: true, hold: false,
             failureDetail: "Maximum number of apps for free development has been reached"))
@@ -523,8 +853,9 @@ final class BuildCoordinatorTests: XCTestCase {
         }
     }
 
-    private func setup(builder: FakeBuilder, previousExpiry: Date? = nil, failInstall: Bool = false,
-                       mismatchIdentity: Bool = false, logDirectory: URL? = nil) throws
+    private func setup(builder: any AppBuilding, previousExpiry: Date? = nil, failInstall: Bool = false,
+                       mismatchIdentity: Bool = false, logDirectory: URL? = nil,
+                       artifactInspector: (any ArtifactInspector)? = nil) throws
         -> (BuildCoordinator, FakeDevices, BuildRequest, MemoryLibrary) {
         let projectURL = FileManager.default.temporaryDirectory.appendingPathComponent("fixture-\(UUID().uuidString).xcodeproj", isDirectory: true)
         try FileManager.default.createDirectory(at: projectURL, withIntermediateDirectories: true)
@@ -537,7 +868,7 @@ final class BuildCoordinatorTests: XCTestCase {
         let devices = FakeDevices(failInstall: failInstall, mismatchIdentity: mismatchIdentity)
         let resolvedLogDirectory = logDirectory ?? FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let coordinator = BuildCoordinator(library: library, deviceService: devices, builder: builder,
-            artifactInspector: FakeArtifactInspector(), logStore: FailureLogStore(directoryURL: resolvedLogDirectory))
+            artifactInspector: artifactInspector ?? FakeArtifactInspector(), logStore: FailureLogStore(directoryURL: resolvedLogDirectory))
         let request = BuildRequest(project: project, projectURL: projectURL,
             derivedDataURL: BuildCoordinator.derivedDataDirectory(for: project), destinationDeviceID: testDevice.id)
         return (coordinator, devices, request, library)

@@ -35,6 +35,98 @@ final class InstalledAppsViewTests: XCTestCase {
         XCTAssertEqual(observation.status(for: "example.missing.app", selectedDeviceID: selectedDeviceID), .lastObservedAbsent)
     }
 
+    @MainActor
+    func testInventoryRefreshCancellationPreservesInventoryAndSkipsFailureHandling() async {
+        var flow = InstalledAppsRefreshFlow()
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let requestID = flow.begin()
+        let existingInventory = InstalledAppsObservation(deviceID: selectedDeviceID, apps: [app], observedAt: .now,
+                                                          freshness: .current, refreshFailed: false)
+        var inventory: InstalledAppsObservation? = existingInventory
+        var alertPresented = false
+        let error = CancellationError()
+
+        await flow.handleFailure(error, requestID: requestID,
+                                 selectedDeviceID: selectedDeviceID, deviceID: selectedDeviceID) {
+            inventory = nil
+            alertPresented = true
+            _ = try? FailureLogStore(directoryURL: directory).save(operationID: UUID(), stage: .verifyingInstallation,
+                message: "Refresh failed", diagnostic: error.localizedDescription,
+                context: FailureLogContext(operationKind: .installedAppsRefresh, category: .inventory,
+                                           commandSummary: .devicectlDeviceInfoApps))
+        }
+
+        XCTAssertEqual(inventory, existingInventory)
+        XCTAssertFalse(alertPresented)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: directory.path))
+    }
+
+    @MainActor
+    func testOlderInventoryRefreshCompletionKeepsNewerSpinnerActive() {
+        var flow = InstalledAppsRefreshFlow()
+
+        let olderRequestID = flow.begin()
+        let newerRequestID = flow.begin()
+        flow.finish(requestID: olderRequestID)
+
+        XCTAssertTrue(flow.isRefreshing)
+        XCTAssertTrue(flow.isCurrent(requestID: newerRequestID, selectedDeviceID: selectedDeviceID,
+                                      deviceID: selectedDeviceID))
+        flow.finish(requestID: newerRequestID)
+        XCTAssertFalse(flow.isRefreshing)
+    }
+
+    @MainActor
+    func testOrdinaryInventoryRefreshErrorRunsAlertAndFailureLogHandling() async throws {
+        var flow = InstalledAppsRefreshFlow()
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let requestID = flow.begin()
+        let error = NSError(domain: "InventoryFixture", code: 1,
+                            userInfo: [NSLocalizedDescriptionKey: "Inventory query failed."])
+        var alertPresented = false
+        var savedLogPath: String?
+
+        await flow.handleFailure(error, requestID: requestID,
+                                 selectedDeviceID: selectedDeviceID, deviceID: selectedDeviceID) {
+            alertPresented = true
+            savedLogPath = try? FailureLogStore(directoryURL: directory).save(operationID: UUID(),
+                stage: .verifyingInstallation, message: "Refresh failed", diagnostic: error.localizedDescription,
+                context: FailureLogContext(operationKind: .installedAppsRefresh, category: .inventory,
+                                           commandSummary: .devicectlDeviceInfoApps)).path
+        }
+
+        XCTAssertTrue(alertPresented)
+        XCTAssertNotNil(savedLogPath)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: savedLogPath ?? ""))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: directory.path))
+    }
+
+    func testRecoveryVerificationContextPreservesDirectDiscoveryFailureCategoryAndUnavailableStatus() throws {
+        let device = DeviceSelection(id: "fixture-device", name: "Fixture iPhone", platform: "iOS", pairingState: "paired")
+        let failure = DeviceServiceCommandFailure(diagnostic: "Discovery failed.", output: nil,
+            summary: .devicectlListDevices, category: .deviceDiscovery)
+
+        let context = LibraryFailureLogContext.recovery(removalFailed: false, device: device, error: failure)
+
+        XCTAssertEqual(context.operationKind, .recoveryVerification)
+        XCTAssertEqual(context.category, .deviceDiscovery)
+        XCTAssertEqual(context.commandSummary, .devicectlListDevices)
+        XCTAssertEqual(context.device?.name, "Fixture iPhone")
+        XCTAssertEqual(context.device?.identifier, "fixture-device")
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let path = try FailureLogStore(directoryURL: directory).save(operationID: UUID(), stage: .verifyingInstallation,
+            message: "Could not verify.", commandOutput: failure.output, diagnostic: failure.diagnostic, context: context)
+        let log = try String(contentsOf: path, encoding: .utf8)
+        XCTAssertTrue(log.contains("Operation kind: recoveryVerification"))
+        XCTAssertTrue(log.contains("Error category: deviceDiscovery"))
+        XCTAssertTrue(log.contains("Command: xcrun devicectl list devices"))
+        XCTAssertTrue(log.contains("Device identifier: fixture-device"))
+        XCTAssertTrue(log.contains("Exit status: unavailable"))
+    }
+
     func testFreshnessAgesPastTheCurrentWindowWithoutAnotherRefresh() {
         let observedAt = Date(timeIntervalSince1970: 1_000)
         let observation = InstalledAppsObservation(deviceID: selectedDeviceID, apps: [app], observedAt: observedAt,
@@ -46,5 +138,31 @@ final class InstalledAppsViewTests: XCTestCase {
         XCTAssertEqual(observation.refreshed(at: staleAtBoundary).label, "Last observed · stale")
         XCTAssertEqual(observation.status(for: app.bundleID, selectedDeviceID: selectedDeviceID,
                                           now: staleAtBoundary), .lastObservedInstalled)
+    }
+
+    func testStaleRecoveryCannotConfirmAgainstALaterOperationOrWithoutPendingRequest() {
+        let recoveryOperationID = UUID()
+        let laterOperationRequest = BuildRequest(
+            operationID: UUID(),
+            project: TrustedProject(name: "Fixture", kind: .xcodeProject,
+                bookmark: ProjectBookmark(data: Data(), displayPath: "/fixture/Fixture.xcodeproj", isStale: false),
+                buildSettings: ProjectBuildSettings(scheme: "Fixture", configuration: "Debug"),
+                trustedForBuildScripts: true),
+            projectURL: URL(fileURLWithPath: "/fixture/Fixture.xcodeproj"),
+            derivedDataURL: URL(fileURLWithPath: "/tmp/AppShelf-Fixture"),
+            destinationDeviceID: selectedDeviceID)
+        let recovery = InstalledAppRecovery(operationID: recoveryOperationID, deviceID: selectedDeviceID, apps: [app])
+
+        XCTAssertFalse(LibraryView.canConfirmRemoval(recovery: recovery, selectedDeviceID: selectedDeviceID,
+                                                     pendingRequest: laterOperationRequest))
+        XCTAssertFalse(LibraryView.canConfirmRemoval(recovery: recovery, selectedDeviceID: selectedDeviceID,
+                                                     pendingRequest: nil))
+        XCTAssertFalse(LibraryView.canConfirmRemoval(recovery: recovery, selectedDeviceID: otherDeviceID,
+                                                     pendingRequest: laterOperationRequest))
+
+        var sameOperationRequest = laterOperationRequest
+        sameOperationRequest.operationID = recoveryOperationID
+        XCTAssertTrue(LibraryView.canConfirmRemoval(recovery: recovery, selectedDeviceID: selectedDeviceID,
+                                                    pendingRequest: sameOperationRequest))
     }
 }

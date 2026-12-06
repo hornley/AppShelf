@@ -1,7 +1,7 @@
 # AppShelf installed-app inventory and error alerts
 
-**Status:** Approved by the user on 2026-12-04
-**Date:** 2026-12-04
+**Status:** Approved by the user on 2026-12-04; retry behavior amended by the user on 2026-12-06
+**Date:** 2026-12-04 (amended 2026-12-06)
 **Requested by:** AppShelf owner
 
 This approved amendment changes the first milestone only within the boundary below.
@@ -20,7 +20,7 @@ AppShelf will persist the latest successful installed-app observation for each p
 
 The selected phone can be refreshed on request. Cached inventory remains visible as last observed and stale when it is no longer current. A project's installed status comes only from the selected phone's inventory. Before any removal, AppShelf queries that same phone again immediately after the user confirms the specific app.
 
-Only an explicit Apple free-account app-limit error from Build & Install or Renew & Install can start the recovery flow. The user chooses exactly one app, sees a warning that removal deletes its local data, and confirms. AppShelf removes only that app, verifies the result, then offers a separate explicit Retry Installation action. It never retries automatically or removes another app automatically.
+Only an explicit Apple free-account app-limit error from Build & Install or Renew & Install can start the recovery flow. The user chooses exactly one app, sees a warning that removal deletes its local data, and confirms. AppShelf re-queries the same phone immediately before removal, removes only that app, verifies its absence, and automatically resumes the same pending operation once. It does not retry after removal/verification failure, cancellation, or device change, and never removes another app automatically. A repeated free-account limit does not trigger another removal.
 
 Every user-facing failure appears in a plain-language AppShelf pop-up with a useful next step. Detailed, redacted diagnostics remain in local AppShelf logs and are available through Show Details.
 
@@ -62,7 +62,7 @@ The recovery flow is available only when Apple explicitly reports its free-accou
 3. Show a confirmation alert naming the selected app and explaining that removal permanently deletes its local data. Cancel leaves every installed app unchanged.
 4. After confirmation and immediately before issuing removal, query the same phone again. Verify the stable device identifier is unchanged and that the exact selected bundle identifier is still present in the new response. If the device changes, the query fails, the entry is absent, or the result is ambiguous, stop without removing anything and explain the next safe action.
 5. Remove only the selected bundle identifier from that device. Do not remove a second app in the recovery flow. After the removal command succeeds, query the device again. Report removal as confirmed only when the refreshed inventory shows the selected app is absent.
-6. After confirmed removal, report the updated inventory and offer Retry Installation as a separate, explicit action. Never retry automatically. If the user retries and Apple reports the same limit, show the failure and details without offering another removal in that recovery attempt.
+6. After a fresh post-removal query verifies absence, report the updated inventory and automatically resume the same pending operation once. If the retry fails, show the ordinary operation failure and details. If Apple reports the same limit again, do not offer another removal in that recovery attempt.
 
 The recovery is bound to the phone used by the failed operation. A selected-device change or identity mismatch aborts pending cleanup. Browsing the inventory outside this recovery flow has no removal action.
 
@@ -89,8 +89,8 @@ Keep selected-device connection observations separate from installed-app invento
 - A disconnected, locked, changed, or mismatched phone cannot proceed to removal.
 - A failed second query or a missing or ambiguous selected entry aborts before the removal command.
 - A removal command failure does not claim the app was removed. Mark the inventory stale until a successful refresh.
-- A failed post-removal query or a query that still shows the app does not confirm removal and does not offer Retry Installation.
-- Only a confirmed removal enables the separate Retry Installation action.
+- A failed post-removal query or a query that still shows the app does not confirm removal and does not start the retry.
+- Only confirmed removal plus successful absence verification starts the one automatic retry.
 - Any error other than Apple's qualifying free-account-limit error, and every cancellation or launch failure, stops without offering cleanup.
 - Dismissing the recovery flow leaves installed apps unchanged and keeps the original failure and log accessible from the Activity area.
 
@@ -101,7 +101,7 @@ Keep selected-device connection observations separate from installed-app invento
 - Only the explicit Apple free-account-limit result from Build & Install or Renew & Install opens recovery; all other errors and cancellation do not.
 - Fixtures verify refresh-before-review, exactly one explicit selection, the local-data warning, cancel-without-removal, the second query after confirmation, stable device identity, exact bundle-identifier presence, removal of only the selected app, and post-removal verification.
 - Fixtures verify that failure, stale cache, device change, missing or ambiguous entries, removal error, or unsuccessful post-removal verification prevents removal or retry as applicable.
-- Confirmed removal offers Retry Installation separately; retry never starts automatically and a repeated limit does not trigger another removal in the same recovery attempt.
+- Confirmed removal plus successful absence verification starts one automatic retry; a repeated limit does not trigger another removal in the same recovery attempt.
 - Every user-facing failure presents a plain-language alert with a next step, and Show Details opens a redacted local diagnostic when available.
 - Use synthetic fixture identifiers and metadata. Do not test app installation or removal against a real iPhone for this feature.
 - Existing project, build, install, renewal, provenance, cancellation, and hardware-validation behavior retains its approved boundaries.

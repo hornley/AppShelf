@@ -38,6 +38,9 @@ enum OperationError: LocalizedError {
     case persistenceFailed(String)
     case inventoryFailed(String)
     case removalFailed(String)
+    case processFailure(category: OperationFailureCategory, logCategory: FailureErrorCategory,
+                        diagnostic: String, output: CommandOutput?, summary: FailureCommandSummary,
+                        sensitivePaths: [String] = [])
 
     var category: OperationFailureCategory {
         switch self {
@@ -55,6 +58,32 @@ enum OperationError: LocalizedError {
         case .persistenceFailed: .persistence
         case .inventoryFailed: .inventory
         case .removalFailed: .removal
+        case .processFailure(let category, _, let diagnostic, _, _, _):
+            Self.isAppleFreeAccountAppLimit(diagnostic) && [.build, .signing, .install].contains(category)
+                ? .freeAccountAppLimit : category
+        }
+    }
+
+    var failureLogCategory: FailureErrorCategory {
+        if case .processFailure(let category, let logCategory, let diagnostic, _, _, _) = self {
+            return Self.isAppleFreeAccountAppLimit(diagnostic) && [.build, .signing, .install].contains(category)
+                ? .freeAccountAppLimit : logCategory
+        }
+        return switch category {
+        case .projectTrust: .projectTrust
+        case .projectUnavailable: .projectUnavailable
+        case .deviceUnavailable: .deviceUnavailable
+        case .deviceLocked: .deviceLocked
+        case .build: .build
+        case .signing: .signing
+        case .install: .install
+        case .launch: .launch
+        case .identity: .identity
+        case .xcodeUnavailable: .xcodeUnavailable
+        case .persistence: .persistence
+        case .inventory: .inventory
+        case .removal: .removal
+        case .freeAccountAppLimit: .freeAccountAppLimit
         }
     }
 
@@ -111,9 +140,25 @@ enum OperationError: LocalizedError {
         case .buildFailed(let detail), .installFailed(let detail), .launchFailed(let detail),
              .signingFailed(let detail), .persistenceFailed(let detail), .inventoryFailed(let detail),
              .removalFailed(let detail): value = detail
+        case .processFailure(_, _, let detail, _, _, _): value = detail
         default: return nil
         }
         return value.isEmpty ? nil : value
+    }
+
+    var failureCommandOutput: CommandOutput? {
+        if case .processFailure(_, _, _, let output, _, _) = self { return output }
+        return nil
+    }
+
+    var failureCommandSummary: FailureCommandSummary? {
+        if case .processFailure(_, _, _, _, let summary, _) = self { return summary }
+        return nil
+    }
+
+    var failureSensitivePaths: [String] {
+        if case .processFailure(_, _, _, _, _, let paths) = self { return paths }
+        return []
     }
 
     private static func isAppleFreeAccountAppLimit(_ detail: String) -> Bool {
@@ -122,6 +167,7 @@ enum OperationError: LocalizedError {
         // signing or provisioning failures must remain ordinary failures.
         return text.contains("maximum number of apps for free development") ||
             text.contains("maximum number of apps installed using a free provisioning profile") ||
-            text.contains("maximum number of apps using a free developer profile")
+            text.contains("maximum number of apps using a free developer profile") ||
+            text.contains("this device has reached the maximum number of installed apps using a free developer profile")
     }
 }

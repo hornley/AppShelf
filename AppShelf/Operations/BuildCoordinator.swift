@@ -6,12 +6,37 @@ struct InstalledAppRecovery: Sendable, Equatable {
     var apps: [InstalledApp]
 }
 
-enum InstalledAppRecoveryError: Error, Equatable {
+enum InstalledAppRecoveryError: Error, Equatable, LocalizedError {
     case unavailable
     case deviceChanged
     case appMissingOrAmbiguous
     case notConfirmed
     case retryUnavailable
+
+    var errorDescription: String? {
+        switch self {
+        case .unavailable: "The installed app recovery is no longer available. Refresh installed apps and try again."
+        case .deviceChanged: "The selected iPhone is no longer paired and connected. Reconnect it, then refresh installed apps."
+        case .appMissingOrAmbiguous: "The selected app could not be uniquely confirmed in the current installed-app list. Refresh the list and try again."
+        case .notConfirmed: "App removal requires explicit confirmation."
+        case .retryUnavailable: "The one-time installation retry is no longer available."
+        }
+    }
+}
+
+enum RecoveryFailureStage: Equatable { case beforeRemoval, removalCommand, verification }
+
+struct InstalledAppRecoveryFailure: Error, LocalizedError {
+    let stage: RecoveryFailureStage
+    let underlying: Error
+
+    var errorDescription: String? {
+        switch stage {
+        case .beforeRemoval: "AppShelf could not verify the device and app before removal. \(underlying.localizedDescription)"
+        case .removalCommand: "AppShelf could not confirm whether the selected app was removed. \(underlying.localizedDescription)"
+        case .verification: "The removal command completed, but AppShelf could not verify the selected app’s removal. \(underlying.localizedDescription)"
+        }
+    }
 }
 
 private struct RecoveryAttempt: Sendable {
@@ -36,27 +61,52 @@ struct XcodeAppBuilder: AppBuilding {
                             "-allowProvisioningUpdates", "-showBuildSettings", "-json"]
         let settings = try await commandRunner.run(CommandRequest(executableURL: xcodebuildURL, arguments: settingsArgs,
                                                                   workingDirectory: request.projectURL.deletingLastPathComponent()))
-        guard settings.terminationStatus == 0 else { throw OperationError.buildFailed(settings.stderr.isEmpty ? settings.stdout : settings.stderr) }
+        guard settings.terminationStatus == 0 else { throw Self.processFailure(settings, .build) }
         guard let rows = try? JSONSerialization.jsonObject(with: Data(settings.stdout.utf8)) as? [[String: Any]] else {
-            throw OperationError.buildFailed("Xcode returned invalid build settings. Select a valid iPhone app scheme.")
+            throw Self.processFailure(settings, .build, "Xcode returned invalid build settings. Select a valid iPhone app scheme.")
         }
         let appRows = rows.filter { ($0["buildSettings"] as? [String: String])?["PRODUCT_TYPE"] == "com.apple.product-type.application" &&
                                     (($0["buildSettings"] as? [String: String])?["SUPPORTED_PLATFORMS"] ?? "").contains("iphoneos") }
         guard appRows.count == 1, let buildSettings = appRows[0]["buildSettings"] as? [String: String],
               let productName = buildSettings["FULL_PRODUCT_NAME"], productName.hasSuffix(".app"),
               let productDirectory = buildSettings["TARGET_BUILD_DIR"] else {
-            throw OperationError.buildFailed("Xcode must report exactly one runnable iPhone app target for this scheme. Select an unambiguous app scheme.")
+            throw Self.processFailure(settings, .build, "Xcode must report exactly one runnable iPhone app target for this scheme. Select an unambiguous app scheme.")
         }
         let args = [containerFlag, container, "-scheme", request.project.buildSettings.scheme,
                     "-configuration", request.project.buildSettings.configuration,
                     "-derivedDataPath", request.derivedDataURL.path, "-destination", "id=\(request.destinationDeviceID)",
                     "-allowProvisioningUpdates",
                     "build"]
-        let output = try await commandRunner.run(CommandRequest(executableURL: xcodebuildURL, arguments: args,
-                                                                workingDirectory: request.projectURL.deletingLastPathComponent()))
-        guard output.terminationStatus == 0 else { throw OperationError.buildFailed(output.stderr.isEmpty ? output.stdout : output.stderr) }
+        let output: CommandOutput
+        do {
+            output = try await commandRunner.run(CommandRequest(executableURL: xcodebuildURL, arguments: args,
+                                                                 workingDirectory: request.projectURL.deletingLastPathComponent()))
+        } catch let error as OperationError {
+            if case .processFailure(let category, let logCategory, let diagnostic, let output, let summary, let paths) = error {
+                throw OperationError.processFailure(category: category, logCategory: logCategory,
+                    diagnostic: diagnostic, output: output, summary: summary,
+                    sensitivePaths: paths + [productDirectory])
+            }
+            throw OperationError.processFailure(category: error.category, logCategory: error.failureLogCategory,
+                diagnostic: error.diagnostic ?? error.localizedDescription, output: nil, summary: .unavailable,
+                sensitivePaths: [productDirectory])
+        } catch {
+            throw OperationError.processFailure(category: .build, logCategory: .build,
+                diagnostic: error.localizedDescription, output: nil, summary: .unavailable,
+                sensitivePaths: [productDirectory])
+        }
+        guard output.terminationStatus == 0 else {
+            throw Self.processFailure(output, .build, sensitivePaths: [productDirectory])
+        }
         return BuildOutput(appURL: URL(fileURLWithPath: productDirectory).appendingPathComponent(productName),
                            stdout: output.stdout, stderr: output.stderr)
+    }
+
+    private static func processFailure(_ output: CommandOutput, _ category: OperationFailureCategory,
+                                       _ diagnostic: String? = nil, sensitivePaths: [String] = []) -> OperationError {
+        .processFailure(category: category, logCategory: .build,
+                        diagnostic: diagnostic ?? (output.stderr.isEmpty ? output.stdout : output.stderr),
+                        output: output, summary: .xcodebuild, sensitivePaths: sensitivePaths)
     }
 }
 
@@ -123,6 +173,8 @@ actor BuildCoordinator: BuildInstalling {
         activeOperation = request.operationID
         defer { activeOperation = nil; activeBuild = nil; cancelled.remove(request.operationID) }
         var stage: OperationStage = .validating
+        var failedCommandSummary: FailureCommandSummary?
+        var productDirectoryPath: String?
         do {
             guard request.destinationDeviceID == device.id else { throw OperationError.deviceUnavailable }
             let snapshot = try await library.load()
@@ -149,9 +201,25 @@ actor BuildCoordinator: BuildInstalling {
             let trustedRequest = BuildRequest(operationID: request.operationID, project: project, projectURL: resolved.url,
                 derivedDataURL: request.derivedDataURL, destinationDeviceID: device.id)
             let buildTask = Task { try await builder.build(trustedRequest) }
+            failedCommandSummary = .xcodebuild
             activeBuild = buildTask
-            let buildOutput = try await buildTask.value
+            let buildOutput: BuildOutput
+            do { buildOutput = try await buildTask.value }
+            catch is CancellationError { throw CancellationError() }
+            catch let error as OperationError {
+                if case .processFailure = error { throw error }
+                throw OperationError.processFailure(category: error.category, logCategory: error.failureLogCategory,
+                    diagnostic: error.diagnostic ?? error.localizedDescription, output: nil, summary: .unavailable,
+                    sensitivePaths: [request.projectURL.path, request.derivedDataURL.path])
+            }
+            catch {
+                throw OperationError.processFailure(category: .build, logCategory: .build,
+                    diagnostic: error.localizedDescription, output: nil, summary: .unavailable,
+                    sensitivePaths: [request.projectURL.path, request.derivedDataURL.path])
+            }
+            failedCommandSummary = nil
             activeBuild = nil
+            productDirectoryPath = buildOutput.appURL.deletingLastPathComponent().path
             try checkCancelled(request.operationID)
             stage = .inspectingArtifact; await progress(stage, "Inspecting signed app…")
             let artifact: SignedArtifact
@@ -163,15 +231,20 @@ actor BuildCoordinator: BuildInstalling {
             stage = .installing; await progress(stage, "Installing in place…")
             try checkCancelled(request.operationID)
             do { try await deviceService.install(appURL: artifact.appURL, deviceID: device.id) }
+            catch let failure as DeviceServiceCommandFailure { throw failure.asOperationError(category: .install) }
             catch { throw OperationError.installFailed(error.localizedDescription) }
             try checkCancelled(request.operationID)
             stage = .verifyingInstallation; await progress(stage, "Verifying installed app…")
-            let apps = try await deviceService.listApps(deviceID: device.id)
+            let apps: [DeviceApp]
+            do { apps = try await deviceService.listApps(deviceID: device.id) }
+            catch let failure as DeviceServiceCommandFailure { throw failure.asOperationError(category: .inventory) }
+            catch { throw OperationError.inventoryFailed(error.localizedDescription) }
             try checkCancelled(request.operationID)
             guard apps.contains(where: { $0.bundleID == artifact.bundleID }) else { throw OperationError.identityMismatch }
             stage = .launching; await progress(stage, "Opening app…")
             try checkCancelled(request.operationID)
             do { try await deviceService.launch(bundleID: artifact.bundleID, deviceID: device.id) }
+            catch let failure as DeviceServiceCommandFailure { throw failure.asOperationError(category: .launch) }
             catch { throw OperationError.launchFailed(error.localizedDescription) }
             try checkCancelled(request.operationID)
             let now = Date()
@@ -192,12 +265,29 @@ actor BuildCoordinator: BuildInstalling {
             let isCancelled = error is CancellationError || isCancelled(request.operationID)
             let finalStage: OperationStage = isCancelled ? .cancelled : .failed
             if isCancelled { recoveries.removeValue(forKey: request.operationID) }
-            let message = isCancelled ? "Operation cancelled; no later stage was started." : FailureLogStore.redact(error.localizedDescription)
-            let detail = (error as? OperationError)?.diagnostic
-            let logOutput = detail.map { CommandOutput(stdout: "", stderr: $0, terminationStatus: 1) }
+            let operationError = error as? OperationError
+            let message = isCancelled ? "Operation cancelled; no later stage was started." :
+                (operationError?.userMessage ?? FailureLogStore.redact(error.localizedDescription))
+            let detail = operationError?.diagnostic
+            let failureKind: FailureOperationKind = operationKind == .renewAndInstall ? .renewAndInstall : .buildAndInstall
+            let context = FailureLogContext(
+                operationKind: failureKind,
+                category: operationError?.failureLogCategory ?? .operationFailure,
+                device: FailureDeviceContext(name: device.name, identifier: device.id),
+                commandSummary: operationError?.failureCommandSummary ?? failedCommandSummary,
+                sensitivePaths: [request.projectURL.path, request.projectURL.deletingLastPathComponent().path,
+                                 request.derivedDataURL.path] + (productDirectoryPath.map { [$0] } ?? [])
+                    + (operationError?.failureSensitivePaths ?? [])
+            )
             let log: URL?
-            do { log = try logStore.save(operationID: request.operationID, stage: stage, message: message, commandOutput: logOutput) }
-            catch { log = nil }
+            if isCancelled {
+                log = nil
+            } else {
+                do { log = try logStore.save(operationID: request.operationID, stage: stage, message: message,
+                                             commandOutput: operationError?.failureCommandOutput,
+                                             diagnostic: detail, context: context) }
+                catch { log = nil }
+            }
             let result = OperationResult(operationID: request.operationID, stage: finalStage, message: message,
                                          completedAt: Date(), failureLogPath: log?.path)
             var resultPersisted = false
@@ -247,30 +337,42 @@ actor BuildCoordinator: BuildInstalling {
         recoveries[operationID] = attempt
 
         // Revalidate device identity and inventory after confirmation, directly before removal.
-        let devices = try await deviceService.discoverPairedDevices()
+        let devices: [DeviceSelection]
+        do { devices = try await deviceService.discoverPairedDevices() }
+        catch { throw InstalledAppRecoveryFailure(stage: .beforeRemoval, underlying: error) }
         if isCancelled(operationID) { recoveries.removeValue(forKey: operationID); throw CancellationError() }
         guard let selected = devices.first(where: { $0.id == attempt.deviceID }),
               selected.id == currentDeviceID, selected.pairingState == "paired",
               selected.lastObservation?.connectionState == .connected,
-              selected.lastObservation?.isLocked == false else {
+              selected.lastObservation?.isLocked != true else {
             recoveries.removeValue(forKey: operationID)
-            throw InstalledAppRecoveryError.deviceChanged
+            throw InstalledAppRecoveryFailure(stage: .beforeRemoval, underlying: InstalledAppRecoveryError.deviceChanged)
         }
         let beforeRemoval: [DeviceApp]
         do { beforeRemoval = try await deviceService.listApps(deviceID: attempt.deviceID) }
-        catch { throw OperationError.inventoryFailed(error.localizedDescription) }
+        catch let failure as DeviceServiceCommandFailure {
+            throw InstalledAppRecoveryFailure(stage: .beforeRemoval, underlying: failure.asOperationError(category: .inventory))
+        }
+        catch { throw InstalledAppRecoveryFailure(stage: .beforeRemoval, underlying: OperationError.inventoryFailed(error.localizedDescription)) }
         if isCancelled(operationID) { recoveries.removeValue(forKey: operationID); throw CancellationError() }
         let matches = beforeRemoval.filter { $0.bundleID == bundleID }
-        guard matches.count == 1 else { throw InstalledAppRecoveryError.appMissingOrAmbiguous }
+        guard matches.count == 1 else {
+            throw InstalledAppRecoveryFailure(stage: .beforeRemoval, underlying: InstalledAppRecoveryError.appMissingOrAmbiguous)
+        }
         do { try await library.recordInstalledApps(deviceID: attempt.deviceID, apps: beforeRemoval) }
-        catch { throw OperationError.persistenceFailed(error.localizedDescription) }
+        catch {
+            throw InstalledAppRecoveryFailure(stage: .beforeRemoval, underlying: OperationError.persistenceFailed(error.localizedDescription))
+        }
         if isCancelled(operationID) { recoveries.removeValue(forKey: operationID); throw CancellationError() }
 
         do { try await deviceService.removeApp(bundleID: bundleID, deviceID: attempt.deviceID) }
         catch {
             recoveries.removeValue(forKey: operationID)
             try? await library.markInstalledAppsStale(deviceID: attempt.deviceID)
-            throw OperationError.removalFailed(error.localizedDescription)
+            if let failure = error as? DeviceServiceCommandFailure {
+                throw InstalledAppRecoveryFailure(stage: .removalCommand, underlying: failure.asOperationError(category: .removal))
+            }
+            throw InstalledAppRecoveryFailure(stage: .removalCommand, underlying: OperationError.removalFailed(error.localizedDescription))
         }
         if isCancelled(operationID) {
             recoveries.removeValue(forKey: operationID)
@@ -287,7 +389,10 @@ actor BuildCoordinator: BuildInstalling {
         catch {
             recoveries.removeValue(forKey: operationID)
             try? await library.markInstalledAppsStale(deviceID: attempt.deviceID)
-            throw OperationError.inventoryFailed(error.localizedDescription)
+            if let failure = error as? DeviceServiceCommandFailure {
+                throw InstalledAppRecoveryFailure(stage: .verification, underlying: failure.asOperationError(category: .inventory))
+            }
+            throw InstalledAppRecoveryFailure(stage: .verification, underlying: OperationError.inventoryFailed(error.localizedDescription))
         }
         if isCancelled(operationID) {
             recoveries.removeValue(forKey: operationID)
@@ -298,7 +403,7 @@ actor BuildCoordinator: BuildInstalling {
         catch {
             recoveries.removeValue(forKey: operationID)
             try? await library.markInstalledAppsStale(deviceID: attempt.deviceID)
-            throw OperationError.persistenceFailed(error.localizedDescription)
+            throw InstalledAppRecoveryFailure(stage: .verification, underlying: OperationError.persistenceFailed(error.localizedDescription))
         }
         if isCancelled(operationID) {
             recoveries.removeValue(forKey: operationID)
@@ -308,7 +413,7 @@ actor BuildCoordinator: BuildInstalling {
         guard !afterRemoval.contains(where: { $0.bundleID == bundleID }) else {
             recoveries.removeValue(forKey: operationID)
             try? await library.markInstalledAppsStale(deviceID: attempt.deviceID)
-            throw InstalledAppRecoveryError.appMissingOrAmbiguous
+            throw InstalledAppRecoveryFailure(stage: .verification, underlying: InstalledAppRecoveryError.appMissingOrAmbiguous)
         }
         attempt.apps = afterRemoval.map { InstalledApp(bundleID: $0.bundleID, displayName: $0.displayName,
                                                         version: $0.version, metadata: $0.metadata) }
@@ -317,7 +422,7 @@ actor BuildCoordinator: BuildInstalling {
         return InstalledAppRecovery(operationID: operationID, deviceID: attempt.deviceID, apps: attempt.apps)
     }
 
-    /// A separate explicit UI action consumes the one retry granted by confirmed removal.
+    /// Consumes the one retry granted only after confirmed removal and absence verification.
     func retryInstallation(_ request: BuildRequest, operationID: UUID, operationKind: OperationKind,
                            device: DeviceSelection,
                            progress: @escaping @Sendable (OperationStage, String) async -> Void) async throws -> OperationOutcome {
@@ -354,7 +459,9 @@ actor BuildCoordinator: BuildInstalling {
     private func isCancelled(_ id: UUID) -> Bool { cancelled.contains(id) || Task.isCancelled }
 
     private func checkDevice(_ id: String) async throws {
-        let devices = try await deviceService.discoverPairedDevices()
+        let devices: [DeviceSelection]
+        do { devices = try await deviceService.discoverPairedDevices() }
+        catch let failure as DeviceServiceCommandFailure { throw failure.asOperationError(category: .deviceUnavailable) }
         guard let current = devices.first(where: { $0.id == id }), current.pairingState == "paired",
               current.lastObservation?.connectionState == .connected else { throw OperationError.deviceUnavailable }
     }

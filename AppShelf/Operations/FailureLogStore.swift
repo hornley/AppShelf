@@ -5,29 +5,85 @@ struct FailureLogStore: Sendable {
 
     /// Writes a friendly summary and keeps any raw failure detail in the redacted
     /// local log, never in the alert text.
-    func save(operationID: UUID, stage: OperationStage, error: OperationError) throws -> URL {
-        let output = error.diagnostic.map {
-            CommandOutput(stdout: "", stderr: $0, terminationStatus: 1)
-        }
-        return try save(operationID: operationID, stage: stage,
-                        message: error.localizedDescription, commandOutput: output)
+    func save(operationID: UUID, stage: OperationStage, error: OperationError,
+              context: FailureLogContext? = nil) throws -> URL {
+        try write(operationID: operationID, stage: stage, message: error.localizedDescription,
+                  stdout: error.failureCommandOutput?.stdout, stderr: error.failureCommandOutput?.stderr,
+                  diagnostic: error.diagnostic, terminationStatus: error.failureCommandOutput.map(\.terminationStatus), context: context)
     }
 
     func save(operationID: UUID, stage: OperationStage, message: String,
-              commandOutput: CommandOutput? = nil) throws -> URL {
+              commandOutput: CommandOutput? = nil, diagnostic: String? = nil,
+              context: FailureLogContext? = nil) throws -> URL {
+        try write(operationID: operationID, stage: stage, message: message,
+                  stdout: commandOutput?.stdout, stderr: commandOutput?.stderr, diagnostic: diagnostic,
+                  terminationStatus: commandOutput.map(\.terminationStatus), context: context)
+    }
+
+    private func write(operationID: UUID, stage: OperationStage, message: String,
+                       stdout: String? = nil, stderr: String? = nil,
+                       diagnostic: String? = nil, terminationStatus: Int32?, context: FailureLogContext?) throws -> URL {
         try FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
         let url = directoryURL.appendingPathComponent("operation-\(operationID.uuidString).log")
-        var contents = "AppShelf operation \(operationID.uuidString)\nStage: \(stage.rawValue)\n\(Self.redact(message))\n"
-        if let commandOutput {
-            contents += "\nExit status: \(commandOutput.terminationStatus)\n"
-            if !commandOutput.stderr.isEmpty { contents += "\nstderr (tail):\n\(Self.redact(commandOutput.stderr))\n" }
-            if !commandOutput.stdout.isEmpty { contents += "\nstdout (tail):\n\(Self.redact(commandOutput.stdout))\n" }
+        let paths = ([NSHomeDirectory()] + (context?.sensitivePaths ?? [])).filter(Self.isRedactablePath)
+        let deviceIdentifier = context?.device?.identifier
+        let redact: (String) -> String = { Self.redact($0, sensitivePaths: paths) }
+        var contents = "AppShelf operation \(operationID.uuidString)\n"
+        if let context {
+            contents += "Timestamp (UTC): \(Self.timestamp(context.timestamp))\n"
+            contents += "Operation kind: \(context.operationKind.rawValue)\n"
+        } else {
+            contents += "Timestamp (UTC): unavailable\nOperation kind: unavailable\n"
         }
+        contents += "Stage: \(stage.rawValue)\n"
+        if let context {
+            contents += "Error category: \(context.category.rawValue)\n"
+            contents += "Device name: \(context.device.map { redact($0.name) } ?? "unavailable")\n"
+            contents += "Device identifier: \(context.device?.identifier ?? "unavailable")\n"
+            contents += "Command: \(context.commandSummary?.rawValue ?? "unavailable")\n"
+        } else {
+            contents += "Error category: unavailable\nDevice name: unavailable\nDevice identifier: unavailable\nCommand: unavailable\n"
+        }
+        contents += "\(redactDiagnostic(message, sensitivePaths: paths, deviceIdentifier: deviceIdentifier))\n"
+        contents += "\nExit status: \(terminationStatus.map(String.init) ?? "unavailable")\n"
+        if let stderr, !stderr.isEmpty { contents += "\nstderr (tail):\n\(redactDiagnostic(stderr, sensitivePaths: paths, deviceIdentifier: deviceIdentifier))\n" }
+        if let diagnostic, !diagnostic.isEmpty { contents += "\ndiagnostic (tail):\n\(redactDiagnostic(diagnostic, sensitivePaths: paths, deviceIdentifier: deviceIdentifier))\n" }
+        if let stdout, !stdout.isEmpty { contents += "\nstdout (tail):\n\(redactDiagnostic(stdout, sensitivePaths: paths, deviceIdentifier: deviceIdentifier))\n" }
         try Data(contents.utf8).write(to: url, options: .atomic)
         return url
     }
 
     static func redact(_ text: String) -> String {
+        redact(text, sensitivePaths: [NSHomeDirectory()])
+    }
+
+    private func redactDiagnostic(_ text: String, sensitivePaths: [String], deviceIdentifier: String? = nil) -> String {
+        var source = text
+        if let deviceIdentifier, !deviceIdentifier.isEmpty {
+            source = source.replacingOccurrences(of: deviceIdentifier, with: "[redacted device identifier]")
+        }
+        let cleaned = Self.redact(source, sensitivePaths: sensitivePaths)
+        let transformed = cleaned.components(separatedBy: .newlines).map { line in
+            guard let option = line.range(of: #"(?<!\S)-{1,2}[A-Za-z][A-Za-z0-9_-]*"#, options: .regularExpression) else {
+                return Self.redactDeviceIdentifiers(line)
+            }
+            return Self.redactDeviceIdentifiers(String(line[..<option.lowerBound])) + "[redacted process arguments]"
+        }.map { String($0.prefix(2000)) }.joined(separator: "\n")
+        return Self.prefixUTF8(transformed, maximumBytes: 160_000)
+    }
+
+    private static func redactDeviceIdentifiers(_ line: String) -> String {
+        // CoreDevice identifiers vary in shape; retain the known UDID forms to avoid leaking them.
+        let patterns = [
+            #"\b[0-9A-Fa-f]{40}\b"#,
+            #"\b[0-9A-Fa-f]{8}-[A-Za-z0-9-]{6,}\b"#
+        ]
+        return patterns.reduce(line) { result, pattern in
+            result.replacingOccurrences(of: pattern, with: "[redacted device identifier]", options: .regularExpression)
+        }
+    }
+
+    private static func redact(_ text: String, sensitivePaths: [String]) -> String {
         var output: [String] = []
         var block: String?
         var quotedCredential: Character?
@@ -121,10 +177,29 @@ struct FailureLogStore: Sendable {
                 pendingCredentialValue = true
                 continue
             }
-            output.append(redactCredentials(in: line))
+            output.append(String(Self.redactDeviceIdentifiers(redactPaths(in: redactCredentials(in: line), paths: sensitivePaths)).prefix(2000)))
         }
         let retained = output.suffix(80).map { String($0.prefix(2000)) }.joined(separator: "\n")
         return prefixUTF8(retained, maximumBytes: 160_000)
+    }
+
+    private static func redactPaths(in text: String, paths: [String]) -> String {
+        paths.filter(isRedactablePath).sorted { $0.count > $1.count }.reduce(text) { result, path in
+            result.replacingOccurrences(of: path, with: "[redacted path]", options: [.caseInsensitive])
+        }
+    }
+
+    private static func isRedactablePath(_ path: String) -> Bool {
+        guard path.hasPrefix("/"), path != "/" else { return false }
+        let components = path.split(separator: "/")
+        return components.count >= 2 && !components.contains(".") && !components.contains("..")
+    }
+
+    private static func timestamp(_ date: Date) -> String {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        return formatter.string(from: date)
     }
 
     private static func isEnvironmentHeader(_ lower: String) -> Bool {
@@ -153,7 +228,7 @@ struct FailureLogStore: Sendable {
         let lower = line.lowercased()
         let sensitiveMarkers = ["password", "private key", "private_key", "privatekey", "token", "secret", "api-key", "api_key", "apikey", "authorization", "auth", "bearer ", "basic "]
         if sensitiveMarkers.contains(where: lower.contains) { return "[redacted credential-bearing diagnostic]" }
-        return String(line.prefix(2000))
+        return line
     }
 
     private static func openCredentialQuote(in line: String) -> Character? {

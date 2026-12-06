@@ -2,6 +2,8 @@
 
 Status: the local app build and all 69 macOS tests pass; project setup and persistence were observed in the AppShelf UI. HardwareSample Build & Install and Renew & Install both completed and opened the app. The signing expiry remained Dec 10, 2026 at 00:46, and the known sentinel hash matched before and after both in-place operations. The row shows the expiry after a fresh app observation, then returns to Unknown after the 120-second observation window until refreshed. A separate test-project install failed at Apple’s free-account limit; no app was removed or retried. USB-only behavior remains unproven.
 
+2026-12-06 behavior amendment: after the user confirms removal, AppShelf now resumes the same pending Build & Install or Renew & Install once only after a fresh query verifies the selected app is absent. Failed/cancelled/unverified removals and device changes do not start the retry; a retry that hits the free-account limit again does not offer another cleanup. This code/documentation amendment was not built, tested, or exercised on hardware in this turn.
+
 ## Existing baseline evidence
 
 This is prior `HardwareSample` evidence from [`milestone-zero/validation.md`](../milestone-zero/validation.md), not a result from the new AppShelf Mac app:
@@ -18,6 +20,82 @@ Reconfirm the current host, Xcode, phone identity/state, sample state, and avail
 ## New AppShelf Mac app checks
 
 Record only observed results below. The prior HardwareSample baseline is separate evidence and does not establish current device state.
+
+### Issue #2 — imported project update checks (2026-12-05)
+
+This feature was validated with synthetic project and inspector fixtures only.
+No iPhone inventory, installation, removal, or other hardware operation was
+performed.
+
+```sh
+xcodebuild -project AppShelf.xcodeproj -scheme AppShelf \
+  -destination 'platform=macOS' \
+  -derivedDataPath /tmp/AppShelf-MacApp/DerivedData build
+
+xcodebuild -project AppShelf.xcodeproj -scheme AppShelf \
+  -destination 'platform=macOS' \
+  -derivedDataPath /tmp/AppShelf-MacApp/DerivedData test
+```
+
+Results:
+
+- Build succeeded.
+- Tests succeeded: **120 passed, 0 failed, 0 skipped**.
+- Full result bundle: `/tmp/AppShelf-MacApp/DerivedData/Logs/Test/Test-AppShelf-2026.12.05_09-20-00-+0800.xcresult`.
+- Focused `ProjectUpdateCheckTests` coverage passed with 8 tests, including changed identity, missing/ambiguous/empty identity, unreadable bookmarks, stale request ordering, selection invalidation, batch cancellation, and diagnostic redaction.
+- Review gates passed: specification compliance and code quality. No hardware validation is claimed for the hourly scheduler or update-check UI.
+- Final integrated review passed with no actionable findings.
+
+### Failure-log context — 2026-12-06
+
+Validation used deterministic fixtures and the macOS test destination. No
+iPhone inventory, install, launch, removal, or other device operation was
+performed for this change.
+
+Executed from the repository root:
+
+```sh
+xcodebuild -project AppShelf.xcodeproj -scheme AppShelf \
+  -destination 'platform=macOS' \
+  -derivedDataPath /tmp/AppShelf-MacApp/DerivedData build
+
+xcodebuild -project AppShelf.xcodeproj -scheme AppShelf \
+  -destination 'platform=macOS' \
+  -derivedDataPath /tmp/AppShelf-MacApp/DerivedData test
+```
+
+Results:
+
+- Build succeeded.
+- Full test suite succeeded: **169 passed, 0 failed, 0 skipped** on macOS 26.5 (arm64).
+- Result bundle: `/tmp/AppShelf-MacApp/DerivedData/Logs/Test/Test-AppShelf-2026.12.06_02-19-07-+0800.xcresult`.
+- Specification-compliance and code-quality reviews passed, followed by a final integrated review with no actionable findings.
+- Fixtures cover contextual redaction for project, source, build-product, and temporary paths; retained failure details after project relocation; unavailable process metadata; and failure logging boundaries. No hardware validation is claimed for these behaviors.
+
+### Final integrated validation — automatic retry, request-bound diagnostics, and stale-recovery invalidation — 2026-12-06
+
+Executed from the repository root on arm64 macOS 26.5 after integrating the
+automatic-retry UI, request-bound diagnostic, and stale-recovery invalidation
+fixes. No device operations or manual UI validation were performed.
+
+```sh
+xcodebuild -project AppShelf.xcodeproj -scheme AppShelf \
+  -destination 'platform=macOS' \
+  -derivedDataPath /tmp/AppShelf-MacApp/DerivedData build
+
+xcodebuild -project AppShelf.xcodeproj -scheme AppShelf \
+  -destination 'platform=macOS' \
+  -derivedDataPath /tmp/AppShelf-MacApp/DerivedData test
+```
+
+Results:
+
+- Build succeeded.
+- Full test suite succeeded: **171 passed, 0 failed, 0 skipped** on arm64 macOS 26.5.
+- Result bundle: `/tmp/AppShelf-MacApp/DerivedData/Logs/Test/Test-AppShelf-2026.12.06_11-53-56-+0800.xcresult`.
+- Final specification-compliance and code-quality review: **PASS**.
+- Fixtures now cover superseded recovery invalidation and operation matching. These
+  results provide no device or manual UI evidence for the automatic-retry behavior.
 
 ### Local build, test, and launch
 
@@ -113,5 +191,5 @@ Results:
 
 - Build succeeded.
 - Full test suite succeeded: **112 passed, 0 failed, 0 skipped**. Result bundle: `/tmp/AppShelf-MacApp/DerivedData/Logs/Test/Test-AppShelf-2026.12.05_06-34-36-+0800.xcresult`.
-- Synthetic fixtures cover per-device inventory persistence and migration, current/stale/unknown status and 120-second aging, selected project bundle identity, inventory parsing, friendly failures and diagnostic redaction, and the one-app recovery gates including confirmation, re-query, exact removal, verification, cancellation, and separate retry.
+- The earlier synthetic fixtures cover per-device inventory persistence and migration, current/stale/unknown status and 120-second aging, selected project bundle identity, inventory parsing, friendly failures and diagnostic redaction, and the one-app recovery gates including confirmation, re-query, exact removal, verification, cancellation, and a separately invoked retry. Those historical checks predate the 2026-12-06 automatic-retry amendment and do not validate it.
 - No manual GUI or UI automation was performed for this check. The user separately authorized a read-only phone inventory refresh for the AppShelf launch. Automated validation remained fixture-based; no install or removal test was performed.
