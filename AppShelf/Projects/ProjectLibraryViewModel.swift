@@ -51,6 +51,8 @@ final class ProjectLibraryViewModel: ObservableObject {
     private var updateFailureOutputs: [UUID: (request: ProjectUpdateCheckRequest, output: CommandOutput?, projectPath: String?)] = [:]
     private var inspectionRequests: [UUID: UUID] = [:]
     private var inspectionCacheWrites: [UUID: UUID] = [:]
+    private var mutationResponseGeneration: UInt64 = 0
+    private var appliedMutationResponseGeneration: UInt64 = 0
 
     init(store: any LibraryStore = ProjectLibraryStore(), inspector: any ProjectInspector) {
         self.store = store
@@ -126,12 +128,12 @@ final class ProjectLibraryViewModel: ObservableObject {
     func locate(_ project: TrustedProject, at url: URL) async -> TrustedProject? {
         guard requireLoaded() else { return nil }
         let locateRequest = UUID()
+        guard snapshot.projects.contains(where: { $0.id == project.id }) else { return nil }
         selectionRequests[project.id] = locateRequest
         updateRequests[project.id] = UUID()
         updateFailureOutputs.removeValue(forKey: project.id)
         updateChecks[project.id] = .unknown(nextStep: "Check for Updates to confirm the located project identity.", detail: nil)
         inspectionRequests[project.id] = UUID()
-        inspectionCacheWrites[project.id] = UUID()
         do {
             let access = url.startAccessingSecurityScopedResource()
             defer { if access { url.stopAccessingSecurityScopedResource() } }
@@ -164,7 +166,9 @@ final class ProjectLibraryViewModel: ObservableObject {
             let updatedSettings = updated.buildSettings
             let updatedTrust = updated.trustedForBuildScripts
             let updatedInstallation = updated.lastInstallation
-            inspections[project.id] = inspection
+            guard !Task.isCancelled,
+                  selectionRequests[project.id] == locateRequest,
+                  snapshot.projects.contains(where: { $0.id == project.id }) else { return nil }
             try await mutateLatest { snapshot in
                 guard let index = snapshot.projects.firstIndex(where: { $0.id == project.id }) else { return }
                 snapshot.projects[index].kind = updatedKind
@@ -173,9 +177,16 @@ final class ProjectLibraryViewModel: ObservableObject {
                 snapshot.projects[index].trustedForBuildScripts = updatedTrust
                 snapshot.projects[index].lastInstallation = updatedInstallation
             }
+            guard let committed = snapshot.projects.first(where: { $0.id == project.id }),
+                  sameBookmark(committed.bookmark, updatedBookmark), committed.kind == updatedKind else { return nil }
+            inspectionRequests[project.id] = UUID()
+            inspectionCacheWrites[project.id] = UUID()
             updateRequests[project.id] = UUID()
             updateFailureOutputs.removeValue(forKey: project.id)
+            inspections.removeValue(forKey: project.id)
             updateChecks[project.id] = .unknown(nextStep: "Check for Updates to confirm the located project identity.", detail: nil)
+            inspections[project.id] = inspection
+            guard selectionRequests[project.id] == locateRequest else { return nil }
             return snapshot.projects.first(where: { $0.id == project.id })
         } catch {
             guard selectionRequests[project.id] == locateRequest else { return nil }
@@ -224,7 +235,11 @@ final class ProjectLibraryViewModel: ObservableObject {
     }
 
     private func mutateLatest(_ mutation: @Sendable (inout LibrarySnapshot) throws -> Void) async throws {
+        mutationResponseGeneration += 1
+        let requestGeneration = mutationResponseGeneration
         let latest = try await store.update { snapshot in try mutation(&snapshot) }
+        guard requestGeneration >= appliedMutationResponseGeneration else { return }
+        appliedMutationResponseGeneration = requestGeneration
         snapshot = latest
         projects = latest.projects
     }
