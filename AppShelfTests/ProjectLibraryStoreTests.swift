@@ -430,6 +430,49 @@ final class ProjectLibraryStoreTests: XCTestCase {
         XCTAssertEqual(cached?.schemes.first?.bundleIdentifier, "com.example.latest")
     }
 
+    func testOlderMutationResponseCannotReplaceNewerLocateState() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let originalURL = directory.appendingPathComponent("Original.xcodeproj", isDirectory: true)
+        let firstURL = directory.appendingPathComponent("First.xcodeproj", isDirectory: true)
+        let latestURL = directory.appendingPathComponent("Latest.xcodeproj", isDirectory: true)
+        try FileManager.default.createDirectory(at: originalURL, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: firstURL, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: latestURL, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let project = TrustedProject(name: "Original", kind: .xcodeProject,
+                                     bookmark: try ProjectBookmarkAccess.bookmark(for: originalURL),
+                                     buildSettings: ProjectBuildSettings(scheme: "App", configuration: "Debug"))
+        let store = FirstUpdateResponseGateStore(snapshot: LibrarySnapshot(projects: [project]))
+        let inspector = GatedMultiLocateInspector()
+        let model = await MainActor.run {
+            ProjectLibraryViewModel(store: store, inspector: inspector)
+        }
+        await model.load()
+
+        let firstLocate = Task { await model.locate(project, at: firstURL) }
+        await inspector.waitForInspection(at: firstURL)
+        await inspector.releaseInspection(at: firstURL)
+        await store.waitForFirstUpdate()
+
+        let latestLocate = Task { await model.locate(project, at: latestURL) }
+        await inspector.waitForInspection(at: latestURL)
+        await inspector.releaseInspection(at: latestURL)
+        let latestResult = await latestLocate.value
+        let located = try XCTUnwrap(latestResult)
+        XCTAssertEqual(located.bookmark.displayPath, latestURL.path)
+
+        await store.releaseFirstUpdate()
+        let firstResult = await firstLocate.value
+        XCTAssertNil(firstResult)
+
+        let saved = try await store.load().projects[0]
+        XCTAssertEqual(saved.bookmark.displayPath, latestURL.path)
+        let current = await MainActor.run { model.projects.first }
+        XCTAssertEqual(current?.bookmark.displayPath, latestURL.path)
+        let cached = await MainActor.run { model.inspections[project.id] }
+        XCTAssertEqual(cached?.schemes.first?.bundleIdentifier, "com.example.latest")
+    }
+
     func testLocateInspectionCannotBeOverwrittenByEarlierSuspendedLookup() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let oldURL = directory.appendingPathComponent("Old.xcodeproj", isDirectory: true)

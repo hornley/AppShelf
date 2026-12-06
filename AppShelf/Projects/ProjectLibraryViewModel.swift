@@ -51,6 +51,8 @@ final class ProjectLibraryViewModel: ObservableObject {
     private var updateFailureOutputs: [UUID: (request: ProjectUpdateCheckRequest, output: CommandOutput?, projectPath: String?)] = [:]
     private var inspectionRequests: [UUID: UUID] = [:]
     private var inspectionCacheWrites: [UUID: UUID] = [:]
+    private var mutationResponseGeneration: UInt64 = 0
+    private var appliedMutationResponseGeneration: UInt64 = 0
 
     init(store: any LibraryStore = ProjectLibraryStore(), inspector: any ProjectInspector) {
         self.store = store
@@ -233,7 +235,11 @@ final class ProjectLibraryViewModel: ObservableObject {
     }
 
     private func mutateLatest(_ mutation: @Sendable (inout LibrarySnapshot) throws -> Void) async throws {
+        mutationResponseGeneration += 1
+        let requestGeneration = mutationResponseGeneration
         let latest = try await store.update { snapshot in try mutation(&snapshot) }
+        guard requestGeneration >= appliedMutationResponseGeneration else { return }
+        appliedMutationResponseGeneration = requestGeneration
         snapshot = latest
         projects = latest.projects
     }
