@@ -2,6 +2,15 @@ import XCTest
 @testable import AppShelf
 
 final class ProjectLibraryStoreTests: XCTestCase {
+    func testOperationResultDecodesWithoutOptionalProjectID() throws {
+        let data = Data(#"{"operationID":"00000000-0000-0000-0000-000000000001","stage":"failed","message":"Old record","completedAt":"2026-12-06T00:00:00Z","failureLogPath":null}"#.utf8)
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let result = try decoder.decode(OperationResult.self, from: data)
+        XCTAssertEqual(result.message, "Old record")
+        XCTAssertNil(result.projectID)
+    }
+
     func testProjectPackageValidationAcceptsOnlyMarkedXcodePackageDirectories() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -342,6 +351,40 @@ final class ProjectLibraryStoreTests: XCTestCase {
         XCTAssertNil(refreshed.lastInstallation)
     }
 
+    func testLocateInspectionCannotBeOverwrittenByEarlierSuspendedLookup() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let oldURL = directory.appendingPathComponent("Old.xcodeproj", isDirectory: true)
+        let newURL = directory.appendingPathComponent("New.xcodeproj", isDirectory: true)
+        try FileManager.default.createDirectory(at: oldURL, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: newURL, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let project = TrustedProject(name: "Old", kind: .xcodeProject,
+                                     bookmark: try ProjectBookmarkAccess.bookmark(for: oldURL),
+                                     buildSettings: ProjectBuildSettings(scheme: "NewApp", configuration: "Debug", developmentTeam: nil))
+        let file = directory.appendingPathComponent("library.json")
+        try await ProjectLibraryStore(fileURL: file).save(LibrarySnapshot(projects: [project]))
+        let inspector = GatedInspectionRaceInspector()
+        let model = await MainActor.run {
+            ProjectLibraryViewModel(store: ProjectLibraryStore(fileURL: file), inspector: inspector)
+        }
+        await model.load()
+
+        let oldLookup = Task { await model.inspection(for: project) }
+        await inspector.waitForOldInspection()
+        let locateResult = await model.locate(project, at: newURL)
+        let located = try XCTUnwrap(locateResult)
+        let bundleAfterLocate = await model.bundleIdentifier(for: located)
+        XCTAssertEqual(bundleAfterLocate, "com.example.new")
+
+        await inspector.releaseOldInspection()
+        _ = await oldLookup.value
+
+        let cached = await MainActor.run { model.inspections[project.id] }
+        XCTAssertEqual(cached?.schemes.first?.bundleIdentifier, "com.example.new")
+        let bundleAfterOldCompletion = await model.bundleIdentifier(for: located)
+        XCTAssertEqual(bundleAfterOldCompletion, "com.example.new")
+    }
+
     func testLocateDifferentProjectClearsTrustAndInstallationProvenance() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let originalURL = directory.appendingPathComponent("Original.xcodeproj", isDirectory: true)
@@ -575,6 +618,32 @@ private struct StaticProjectInspector: ProjectInspector {
         ProjectInspection(schemes: [SchemeInspection(scheme: "App", configurations: ["Debug"], developmentTeam: nil),
                                      SchemeInspection(scheme: "Other", configurations: ["Debug"], developmentTeam: nil)])
     }
+}
+
+private actor GatedInspectionRaceInspector: ProjectInspector {
+    private var oldContinuation: CheckedContinuation<Void, Never>?
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func inspect(projectURL: URL, kind: ProjectKind) async throws -> ProjectInspection {
+        if projectURL.lastPathComponent == "Old.xcodeproj" {
+            await withCheckedContinuation { continuation in
+                oldContinuation = continuation
+                waiters.forEach { $0.resume() }
+                waiters.removeAll()
+            }
+            return ProjectInspection(schemes: [SchemeInspection(scheme: "NewApp", configurations: ["Debug"],
+                                                                 developmentTeam: nil, bundleIdentifier: "com.example.old")])
+        }
+        return ProjectInspection(schemes: [SchemeInspection(scheme: "NewApp", configurations: ["Debug"],
+                                                             developmentTeam: nil, bundleIdentifier: "com.example.new")])
+    }
+
+    func waitForOldInspection() async {
+        if oldContinuation != nil { return }
+        await withCheckedContinuation { waiters.append($0) }
+    }
+
+    func releaseOldInspection() { oldContinuation?.resume(); oldContinuation = nil }
 }
 
 private struct FailedInventoryQueryFixture: DeviceService {

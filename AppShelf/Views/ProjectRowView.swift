@@ -33,6 +33,7 @@ struct ProjectRowView: View {
                 }
                 Spacer()
                 Menu {
+                    Button("Build & Install", systemImage: "hammer", action: onBuild)
                     Button("Project Details…", systemImage: "slider.horizontal.3", action: onSettings)
                     Button("Locate Project…", systemImage: "folder", action: onLocate)
                 } label: {
@@ -42,10 +43,8 @@ struct ProjectRowView: View {
                 .accessibilityLabel("More actions for \(project.name)")
                 .disabled(isBusy)
             }
-            HStack(spacing: 18) {
-                deviceSummary
-                Divider().frame(height: 28)
-                VStack(alignment: .leading, spacing: 3) {
+            HStack(alignment: .top, spacing: 20) {
+                VStack(alignment: .leading, spacing: 4) {
                     Text("INSTALLED STATUS").font(.caption2.weight(.semibold)).foregroundStyle(.tertiary)
                     TimelineView(.periodic(from: .now, by: 10)) { timeline in
                         Text(installedStatus(at: timeline.date)).font(.callout)
@@ -54,11 +53,17 @@ struct ProjectRowView: View {
                         Text(nextStep).font(.caption).foregroundStyle(.secondary).lineLimit(2)
                     }
                 }
-                Divider().frame(height: 28)
-                TimelineView(.periodic(from: .now, by: 30)) { timeline in
-                    expirySummary(now: timeline.date)
+                TimelineView(.periodic(from: .now, by: 30)) { timeline in expirySummary(now: timeline.date) }
+            }
+            if let failure = lastOperation, failure.projectID == project.id, failure.stage == .failed {
+                HStack(alignment: .top) {
+                    Label(failure.message, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                    Spacer()
+                    Button("Show Details", action: { if let failureLogPath = failure.failureLogPath { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: failureLogPath)]) } })
+                        .disabled(failure.failureLogPath == nil)
                 }
-                Spacer(minLength: 4)
+                .padding(12)
+                .background(.orange.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
             }
             DisclosureGroup("Last AppShelf installation details") {
                 provenanceDetails
@@ -77,15 +82,13 @@ struct ProjectRowView: View {
                     Spacer()
                 if canCancel { Button("Cancel", action: onCancel).keyboardShortcut(.cancelAction) }
                 } else {
+                    Button("Renew & Install", systemImage: "arrow.clockwise", action: onRenew)
+                        .buttonStyle(.borderedProminent)
+                        .disabled(isBusy || device == nil || isUnavailable || project.buildSettings.scheme.isEmpty)
+                        .help("Build and install this project's app in place, then compare signing expiry")
                     Button("Open", systemImage: "arrow.up.forward.app", action: onOpen)
                         .disabled(isBusy || device == nil || project.lastInstallation == nil || isUnavailable)
                         .help("Open the last AppShelf-installed app on the selected iPhone")
-                    Button("Build & Install", systemImage: "hammer", action: onBuild)
-                        .buttonStyle(.borderedProminent)
-                        .disabled(isBusy || device == nil || isUnavailable || project.buildSettings.scheme.isEmpty)
-                    Button("Renew & Install", systemImage: "arrow.clockwise", action: onRenew)
-                        .disabled(isBusy || device == nil || isUnavailable || project.buildSettings.scheme.isEmpty || project.lastInstallation == nil)
-                        .help("Build and install this project's app in place, then compare signing expiry")
                 }
             }
         }
@@ -95,22 +98,6 @@ struct ProjectRowView: View {
             let inspectedIdentifier = await projectModel.bundleIdentifier(for: project)
             guard !Task.isCancelled else { return }
             bundleIdentifier = inspectedIdentifier
-        }
-    }
-
-    @ViewBuilder private var deviceSummary: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text("SELECTED IPHONE").font(.caption2.weight(.semibold)).foregroundStyle(.tertiary)
-            if let device {
-                Label(device.name, systemImage: "iphone.gen3")
-                    .font(.callout)
-                if let observation = device.lastObservation {
-                    Text("\(observation.connectionState == .connected ? "Connected" : "Last seen offline") · \(observation.observedAt.formatted(date: .abbreviated, time: .shortened))")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-            } else {
-                Text("Choose a device above").font(.callout).foregroundStyle(.secondary)
-            }
         }
     }
 

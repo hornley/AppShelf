@@ -105,6 +105,7 @@ struct OperationResult: Codable, Sendable {
     var completedAt: Date
     var failureLogPath: String?
     var inventoryRefreshFailure: String? = nil
+    var projectID: UUID? = nil
 }
 
 struct InstalledApp: Codable, Sendable, Equatable {

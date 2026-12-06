@@ -63,6 +63,8 @@ struct LibraryView: View {
     @ObservedObject var container: AppContainer
     @ObservedObject private var projectModel: ProjectLibraryViewModel
     @State private var selectedProjectID: UUID?
+    @State private var selectedAppBundleID: String?
+    @State private var projectBundleIdentifiers: [UUID: String] = [:]
     @State private var settingsProject: TrustedProject?
     @State private var runningProjectID: UUID?
     @State private var currentStage: OperationStage = .idle
@@ -92,6 +94,98 @@ struct LibraryView: View {
     }
 
     private var deviceModel: DevicePickerViewModel { container.devices }
+    private var selectedProject: TrustedProject? { projectModel.projects.first { $0.id == selectedProjectID } }
+    private var selectedInstalledApp: InstalledApp? {
+        guard let selectedAppBundleID, !Set(projectBundleIdentifiers.values).contains(selectedAppBundleID) else { return nil }
+        return inventory?.apps.first { $0.bundleID == selectedAppBundleID }
+    }
+
+    private func projectAttention(_ project: TrustedProject) -> Bool {
+        container.lastOperation?.projectID == project.id && container.lastOperation?.stage == .failed
+    }
+
+    private func projectInventoryStatus(_ project: TrustedProject, now: Date) -> ProjectInventoryStatus {
+        inventory?.status(for: projectBundleIdentifiers[project.id], selectedDeviceID: deviceModel.selectedDeviceID, now: now) ?? .unknown
+    }
+
+    private func projectInventoryColor(_ project: TrustedProject, now: Date) -> Color {
+        if projectAttention(project) { return .orange }
+        switch projectInventoryStatus(project, now: now) {
+        case .installedObserved: return .green
+        case .absentObserved: return .secondary
+        case .lastObservedInstalled, .lastObservedAbsent: return .orange
+        case .unknown: return .gray
+        }
+    }
+
+    private func projectInventoryLabel(_ project: TrustedProject, now: Date) -> String {
+        if projectAttention(project) { return "Needs attention" }
+        switch projectInventoryStatus(project, now: now) {
+        case .installedObserved: return "Installed, observed"
+        case .absentObserved: return "Not installed, observed"
+        case .lastObservedInstalled: return "Last observed installed; inventory is stale"
+        case .lastObservedAbsent: return "Last observed absent; inventory is stale"
+        case .unknown: return "Inventory status unknown"
+        }
+    }
+
+    private var noSelectionDetail: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            ContentUnavailableView("Select a project or installed app", systemImage: "sidebar.left",
+                                   description: Text("Choose an item in the sidebar to see its status and available actions."))
+            if let failed = container.lastOperation, failed.stage == .failed,
+               let project = projectModel.projects.first(where: { $0.id == failed.projectID }) {
+                GroupBox("Needs attention · \(project.name)") {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(failed.message).foregroundStyle(.secondary)
+                        Button("Show Details") { revealLog(path: failed.failureLogPath) }
+                            .disabled(failed.failureLogPath == nil)
+                        Button("Open Project") { selectedProjectID = project.id; selectedAppBundleID = nil }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(.horizontal, 36)
+            }
+            Spacer()
+        }
+        .padding(.top, 40)
+    }
+
+    private func unmanagedAppDetail(_ app: InstalledApp, now: Date) -> some View {
+        let currentInventory = inventory?.refreshed(at: now)
+        VStack(alignment: .leading, spacing: 16) {
+            Text(app.displayName?.isEmpty == false ? app.displayName! : app.bundleID).font(.largeTitle.weight(.semibold))
+            Text(app.bundleID).font(.system(.body, design: .monospaced)).foregroundStyle(.secondary).textSelection(.enabled)
+            Label("Installed app · \(currentInventory?.label ?? "Unknown inventory")", systemImage: "iphone.gen3")
+                .foregroundStyle(currentInventory?.isCurrent == true ? Color.secondary : Color.orange)
+            Text("AppShelf can open this app while it is present on the selected iPhone. Rebuilding or renewing it requires adding its Xcode project to the library.")
+                .foregroundStyle(.secondary)
+            Button("Open", systemImage: "arrow.up.forward.app") { openInstalledApp(app) }
+                .buttonStyle(.borderedProminent)
+                .disabled(runningProjectID != nil || recoveryPending || deviceModel.selectedDevice == nil || currentInventory?.isCurrent != true)
+            Spacer()
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func openInstalledApp(_ app: InstalledApp) {
+        guard let device = deviceModel.selectedDevice, runningProjectID == nil, !recoveryPending else { return }
+        errorStateClear(); runningProjectID = UUID(); activeAction = .open
+        let operationID = UUID(); activeOperationID = operationID
+        Task {
+            defer { runningProjectID = nil; activeOperationID = nil; activeAction = nil }
+            do {
+                try await container.coordinator.openInstalledApp(bundleID: app.bundleID, operationID: operationID, device: device) { stage, message in
+                    await MainActor.run { currentStage = stage; stageMessage = message }
+                }
+                container.record(OperationResult(operationID: operationID, stage: .completed, message: "Opened \(app.bundleID).", completedAt: .now, failureLogPath: nil))
+            } catch {
+                currentStage = .failed
+                alertState = AppShelfAlert(title: "Could not open app", message: (error as? OperationError)?.userMessage ?? "AppShelf could not open the app.", nextStep: (error as? OperationError)?.nextStep ?? "Refresh installed apps and try again.", logPath: nil)
+                await refreshInstalledApps(showAlert: false)
+            }
+        }
+    }
 
     private func saveProjectFailureLog() {
         guard let failure = projectModel.failure else { return }
@@ -110,52 +204,67 @@ struct LibraryView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            HStack(alignment: .center) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("AppShelf").font(.largeTitle.weight(.semibold))
-                    Text("Your local Xcode project library").font(.subheadline).foregroundStyle(.secondary)
+        NavigationSplitView {
+            VStack(spacing: 0) {
+                GroupBox {
+                    DevicePickerView(viewModel: deviceModel, onRefresh: { inventory = nil }, onRefreshComplete: {
+                        Task { await container.persistDeviceSelection(); await refreshInstalledApps() }
+                    })
+                    .disabled(runningProjectID != nil || recoveryPending)
                 }
-                Spacer()
-                AddProjectView(model: projectModel).disabled(runningProjectID != nil || recoveryPending).keyboardShortcut("n", modifiers: [.command])
-            }
-            .padding(.horizontal, 24).padding(.vertical, 18)
-            Divider()
-            DevicePickerView(viewModel: deviceModel, onRefresh: {
-                inventory = nil
-            }, onRefreshComplete: {
-                Task { await container.persistDeviceSelection(); await refreshInstalledApps() }
-            })
-            .disabled(runningProjectID != nil || recoveryPending)
-            .padding(.horizontal, 24).padding(.vertical, 12)
-            .background(.bar)
-            Divider()
-            InstalledAppsView(device: deviceModel.selectedDevice, observation: inventory,
-                              isRefreshing: inventoryRefreshFlow.isRefreshing || recoveryPending,
-                              onRefresh: { Task { await refreshInstalledApps(showAlert: true) } })
-                .padding(.horizontal, 20).padding(.vertical, 10)
-            if projectModel.projects.isEmpty {
-                VStack(spacing: 12) {
-                    ContentUnavailableView(
-                        "No projects yet",
-                        systemImage: "folder.badge.plus",
-                        description: Text("Add an Xcode project or workspace to keep its scheme and device installation details together.")
-                    )
-                    AddProjectView(model: projectModel)
-                        .disabled(runningProjectID != nil || recoveryPending)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                List(selection: $selectedProjectID) {
-                    ForEach(projectModel.projects) { project in
-                        projectRow(project)
-                            .tag(project.id)
+                .padding(10)
+                Divider()
+                InstalledAppsView(device: deviceModel.selectedDevice, observation: inventory,
+                                  isRefreshing: inventoryRefreshFlow.isRefreshing || recoveryPending,
+                                  managedBundleIDs: Set(projectBundleIdentifiers.values),
+                                  selectedBundleID: $selectedAppBundleID,
+                                  onRefresh: { Task { await refreshInstalledApps(showAlert: true) } })
+                List {
+                    Section("Projects") {
+                        ForEach(projectModel.projects) { project in
+                            TimelineView(.periodic(from: .now, by: 10)) { timeline in
+                                Button {
+                                    selectedProjectID = project.id
+                                    selectedAppBundleID = nil
+                                } label: {
+                                    HStack {
+                                        Label(project.name, systemImage: "hammer.circle")
+                                        Spacer(minLength: 2)
+                                        Circle().fill(projectInventoryColor(project, now: timeline.date)).frame(width: 7, height: 7)
+                                            .accessibilityLabel(projectInventoryLabel(project, now: timeline.date))
+                                    }
+                                }
+                                .buttonStyle(.plain)
+                                .listRowBackground(selectedProjectID == project.id ? Color.accentColor.opacity(0.15) : nil)
+                                .contextMenu { Button("Remove Project", role: .destructive) { selectedProjectID = project.id; removeSelected() } }
+                            }
+                        }
                     }
-                    .onDeleteCommand { removeSelected() }
                 }
-                .listStyle(.inset)
+                .listStyle(.sidebar)
+                Spacer(minLength: 4)
+                AddProjectView(model: projectModel)
+                    .disabled(runningProjectID != nil || recoveryPending)
+                    .padding(12)
             }
-            activityView
+            .frame(minWidth: 250)
+        } detail: {
+            VStack(spacing: 0) {
+                if let project = selectedProject {
+                    projectRow(project)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                        .padding(24)
+                } else if let app = selectedInstalledApp {
+                    TimelineView(.periodic(from: .now, by: 10)) { timeline in
+                        unmanagedAppDetail(app, now: timeline.date)
+                    }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                        .padding(32)
+                } else {
+                    noSelectionDetail
+                }
+                activityView
+            }
         }
         .alert(alertState?.title ?? "", isPresented: Binding(get: { alertState != nil }, set: { if !$0 { alertState = nil } })) {
             if let alert = alertState {
@@ -220,6 +329,21 @@ struct LibraryView: View {
                 guard !Task.isCancelled else { return }
                 await projectModel.checkAllProjectsForUpdates()
             }
+        }
+        .onChange(of: selectedAppBundleID) { _, newValue in
+            if newValue != nil { selectedProjectID = nil }
+        }
+        .task(id: projectModel.projects.map { "\($0.id)-\($0.bookmark.displayPath)-\($0.bookmark.data.base64EncodedString())-\($0.buildSettings.scheme)-\($0.buildSettings.configuration)" }.joined()) {
+            var identifiers: [UUID: String] = [:]
+            for project in projectModel.projects {
+                let inspectedBundleID = await projectModel.bundleIdentifier(for: project)
+                guard !Task.isCancelled else { return }
+                if let bundleID = inspectedBundleID ?? project.lastInstallation?.bundleID {
+                    identifiers[project.id] = bundleID
+                }
+            }
+            guard !Task.isCancelled else { return }
+            projectBundleIdentifiers = identifiers
         }
         .onChange(of: deviceModel.selectedDeviceID) { _, _ in
             cancelRecoveryWork()
@@ -325,7 +449,7 @@ struct LibraryView: View {
                 if action == .open {
                     currentStage = .validating; stageMessage = "Checking the selected iPhone and last AppShelf installation…"
                     try await container.coordinator.open(project: project, device: device) { stage, message in await MainActor.run { currentStage = stage; stageMessage = message } }
-                    container.record(OperationResult(operationID: operationID, stage: .completed, message: stageMessage, completedAt: .now, failureLogPath: nil))
+                    container.record(OperationResult(operationID: operationID, stage: .completed, message: stageMessage, completedAt: .now, failureLogPath: nil, projectID: project.id))
                 } else {
                     let resolved = try ProjectBookmarkAccess.resolve(project.bookmark)
                     let access = resolved.url.startAccessingSecurityScopedResource(); defer { if access { resolved.url.stopAccessingSecurityScopedResource() } }

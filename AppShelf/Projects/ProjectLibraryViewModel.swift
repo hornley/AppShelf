@@ -49,6 +49,7 @@ final class ProjectLibraryViewModel: ObservableObject {
     private var selectionRequests: [UUID: UUID] = [:]
     private var updateRequests: [UUID: UUID] = [:]
     private var updateFailureOutputs: [UUID: (request: ProjectUpdateCheckRequest, output: CommandOutput?, projectPath: String?)] = [:]
+    private var inspectionRequests: [UUID: UUID] = [:]
 
     init(store: any LibraryStore = ProjectLibraryStore(), inspector: any ProjectInspector) {
         self.store = store
@@ -128,6 +129,7 @@ final class ProjectLibraryViewModel: ObservableObject {
         updateRequests[project.id] = UUID()
         updateFailureOutputs.removeValue(forKey: project.id)
         updateChecks[project.id] = .unknown(nextStep: "Check for Updates to confirm the located project identity.", detail: nil)
+        inspectionRequests[project.id] = UUID()
         do {
             let access = url.startAccessingSecurityScopedResource()
             defer { if access { url.stopAccessingSecurityScopedResource() } }
@@ -182,19 +184,36 @@ final class ProjectLibraryViewModel: ObservableObject {
 
     func inspection(for project: TrustedProject) async -> ProjectInspection? {
         if let cached = inspections[project.id] { return cached }
+        let requestID = UUID()
+        let requestedBookmark = project.bookmark
+        let requestedKind = project.kind
+        inspectionRequests[project.id] = requestID
         do {
-            let resolved = try ProjectBookmarkAccess.resolve(project.bookmark)
+            let resolved = try ProjectBookmarkAccess.resolve(requestedBookmark)
             let access = resolved.url.startAccessingSecurityScopedResource()
             defer { if access { resolved.url.stopAccessingSecurityScopedResource() } }
-            let result = try await inspector.inspect(projectURL: resolved.url, kind: project.kind)
-            inspections[project.id] = result
-            if resolved.isStale || project.bookmark.isStale {
+            let result = try await inspector.inspect(projectURL: resolved.url, kind: requestedKind)
+            guard !Task.isCancelled,
+                  inspectionRequests[project.id] == requestID,
+                  let current = snapshot.projects.first(where: { $0.id == project.id }),
+                  sameBookmark(current.bookmark, requestedBookmark), current.kind == requestedKind else { return nil }
+            if resolved.isStale || requestedBookmark.isStale {
                 let bookmark = try ProjectBookmarkAccess.bookmark(for: resolved.url)
                 try await mutateLatest { snapshot in
-                    guard let index = snapshot.projects.firstIndex(where: { $0.id == project.id }) else { return }
+                    guard let index = snapshot.projects.firstIndex(where: {
+                        $0.id == project.id && $0.bookmark.data == requestedBookmark.data
+                            && $0.bookmark.displayPath == requestedBookmark.displayPath
+                            && $0.bookmark.isStale == requestedBookmark.isStale && $0.kind == requestedKind
+                    }) else { return }
                     snapshot.projects[index].bookmark = bookmark
                 }
             }
+            guard !Task.isCancelled,
+                  inspectionRequests[project.id] == requestID,
+                  let current = snapshot.projects.first(where: { $0.id == project.id }),
+                  sameBookmark(current.bookmark, requestedBookmark) || current.bookmark.displayPath == resolved.url.path,
+                  current.kind == requestedKind else { return nil }
+            inspections[project.id] = result
             return result
         } catch { recordFailure("AppShelf could not inspect this project.", error: error, projectPath: project.bookmark.displayPath); return nil }
     }
@@ -375,6 +394,10 @@ final class ProjectLibraryViewModel: ObservableObject {
                                         output: inspectionError?.commandOutput ?? (error as? OperationError)?.failureCommandOutput,
                                         projectPath: path)
         self.message = message
+    }
+
+    private func sameBookmark(_ lhs: ProjectBookmark, _ rhs: ProjectBookmark) -> Bool {
+        lhs.data == rhs.data && lhs.displayPath == rhs.displayPath && lhs.isStale == rhs.isStale
     }
 
 }

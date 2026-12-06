@@ -346,9 +346,11 @@ final class BuildCoordinatorTests: XCTestCase {
     }
 
     func testBuildFailureDoesNotInstall() async throws {
-        let (coordinator, devices, request, _) = try setup(builder: FakeBuilder(fail: true, hold: false))
+        let (coordinator, devices, request, library) = try setup(builder: FakeBuilder(fail: true, hold: false))
         do { _ = try await coordinator.run(request, device: testDevice, progress: { _, _ in }); XCTFail("Expected failure") }
         catch { }
+        let snapshot = try await library.load()
+        XCTAssertEqual(snapshot.lastOperation?.projectID, request.project.id)
         let counts = await devices.counts()
         XCTAssertEqual(counts.0, 0); XCTAssertEqual(counts.1, 0); XCTAssertEqual(counts.2, 0)
     }
@@ -371,8 +373,46 @@ final class BuildCoordinatorTests: XCTestCase {
         XCTAssertEqual(snapshot.projects.first?.lastInstallation?.artifactSHA256, "abc123")
         XCTAssertEqual(snapshot.projects.first?.lastInstallation?.deviceID, testDevice.id)
         XCTAssertTrue(outcome.result.message.contains("unchanged"))
+        XCTAssertEqual(outcome.result.projectID, request.project.id)
         let counts = await devices.counts()
         XCTAssertEqual(counts.0, 1); XCTAssertEqual(counts.1, 1); XCTAssertEqual(counts.2, 0)
+    }
+
+    func testUnmanagedAppOpenRequiresFreshInventoryPresence() async throws {
+        let (coordinator, devices, _, _) = try setup(builder: FakeBuilder(fail: false, hold: false))
+        await devices.configure(queries: [[]])
+        do {
+            try await coordinator.openInstalledApp(bundleID: "outside.app", operationID: UUID(), device: testDevice) { _, _ in }
+            XCTFail("Expected app missing from selected device")
+        } catch { }
+        let absentCounts = await devices.counts()
+        XCTAssertEqual(absentCounts.1, 0)
+
+        let (presentCoordinator, presentDevices, _, _) = try setup(builder: FakeBuilder(fail: false, hold: false))
+        await presentDevices.configure(queries: [[DeviceApp(bundleID: "outside.app")]])
+        try await presentCoordinator.openInstalledApp(bundleID: "outside.app", operationID: UUID(), device: testDevice) { _, _ in }
+        let presentCounts = await presentDevices.counts()
+        XCTAssertEqual(presentCounts.1, 1)
+        XCTAssertEqual(presentCounts.0, 0)
+    }
+
+    func testCancellingUnmanagedAppOpenDuringInventoryLookupDoesNotLaunch() async throws {
+        let (coordinator, devices, _, _) = try setup(builder: FakeBuilder(fail: false, hold: false))
+        let gate = AsyncGate()
+        let operationID = UUID()
+        await devices.configure(queries: [[DeviceApp(bundleID: "outside.app")]])
+        await devices.suspendQuery(1, on: gate)
+        let task = Task {
+            try await coordinator.openInstalledApp(bundleID: "outside.app", operationID: operationID,
+                                                  device: testDevice) { _, _ in }
+        }
+        let queryEntered = await gate.waitUntilEntered()
+        XCTAssertTrue(queryEntered)
+        await coordinator.cancel(operationID: operationID)
+        await gate.release()
+        do { try await task.value; XCTFail("Expected cancellation") } catch { }
+        let counts = await devices.counts()
+        XCTAssertEqual(counts.1, 0)
     }
 
     func testInstallFailureDoesNotLaunch() async throws {

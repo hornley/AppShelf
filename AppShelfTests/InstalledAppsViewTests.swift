@@ -135,7 +135,9 @@ final class InstalledAppsViewTests: XCTestCase {
         XCTAssertEqual(observation.status(for: app.bundleID, selectedDeviceID: selectedDeviceID,
                                           now: observedAt.addingTimeInterval(119)), .installedObserved)
         let staleAtBoundary = observedAt.addingTimeInterval(120)
-        XCTAssertEqual(observation.refreshed(at: staleAtBoundary).label, "Last observed · stale")
+        let agedObservation = observation.refreshed(at: staleAtBoundary)
+        XCTAssertEqual(agedObservation.label, "Last observed · stale")
+        XCTAssertFalse(agedObservation.isCurrent)
         XCTAssertEqual(observation.status(for: app.bundleID, selectedDeviceID: selectedDeviceID,
                                           now: staleAtBoundary), .lastObservedInstalled)
     }
@@ -164,5 +166,14 @@ final class InstalledAppsViewTests: XCTestCase {
         sameOperationRequest.operationID = recoveryOperationID
         XCTAssertTrue(LibraryView.canConfirmRemoval(recovery: recovery, selectedDeviceID: selectedDeviceID,
                                                     pendingRequest: sameOperationRequest))
+    }
+
+    func testInventoryHidesManagedProjectsAndDuplicateBundleIDs() {
+        let apps = [app, InstalledApp(bundleID: app.bundleID, displayName: "Duplicate"),
+                    InstalledApp(bundleID: "outside.app", displayName: "Outside")]
+        XCTAssertEqual(InstalledAppsView.visibleApps(apps, managedBundleIDs: [app.bundleID]),
+                       [InstalledApp(bundleID: "outside.app", displayName: "Outside")])
+        XCTAssertEqual(InstalledAppsView.visibleApps(apps, managedBundleIDs: []),
+                       [app, InstalledApp(bundleID: "outside.app", displayName: "Outside")])
     }
 }
