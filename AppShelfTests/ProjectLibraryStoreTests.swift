@@ -351,6 +351,85 @@ final class ProjectLibraryStoreTests: XCTestCase {
         XCTAssertNil(refreshed.lastInstallation)
     }
 
+    func testLocateSurvivesConcurrentOriginalBookmarkRenewal() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let originalURL = directory.appendingPathComponent("Original.xcodeproj", isDirectory: true)
+        let locatedURL = directory.appendingPathComponent("Located.xcodeproj", isDirectory: true)
+        try FileManager.default.createDirectory(at: originalURL, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: locatedURL, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        var staleBookmark = try ProjectBookmarkAccess.bookmark(for: originalURL)
+        staleBookmark.isStale = true
+        let project = TrustedProject(name: "Original", kind: .xcodeProject, bookmark: staleBookmark,
+                                     buildSettings: ProjectBuildSettings(scheme: "App", configuration: "Debug"))
+        let file = directory.appendingPathComponent("library.json")
+        try await ProjectLibraryStore(fileURL: file).save(LibrarySnapshot(projects: [project]))
+        let inspector = GatedLocateInspectionInspector(gatedURL: locatedURL)
+        let model = await MainActor.run {
+            ProjectLibraryViewModel(store: ProjectLibraryStore(fileURL: file), inspector: inspector)
+        }
+        await model.load()
+
+        let locate = Task { await model.locate(project, at: locatedURL) }
+        await inspector.waitForInspection(at: locatedURL)
+        let originalInspection = await model.inspection(for: project)
+        XCTAssertEqual(originalInspection?.schemes.first?.bundleIdentifier, "com.example.original")
+        let renewed = await MainActor.run { model.projects.first }
+        XCTAssertEqual(renewed?.bookmark.displayPath, originalURL.path)
+        XCTAssertFalse(renewed?.bookmark.isStale ?? true)
+        await inspector.releaseInspection(at: locatedURL)
+
+        let locateResult = await locate.value
+        let located = try XCTUnwrap(locateResult)
+        XCTAssertEqual(located.bookmark.displayPath, locatedURL.path)
+        let cached = await MainActor.run { model.inspections[project.id] }
+        XCTAssertEqual(cached?.schemes.first?.bundleIdentifier, "com.example.located")
+        let saved = try await ProjectLibraryStore(fileURL: file).load().projects[0]
+        XCTAssertEqual(saved.bookmark.displayPath, locatedURL.path)
+    }
+
+    func testLatestLocateReconcilesCacheAfterEarlierWriteCompletes() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let originalURL = directory.appendingPathComponent("Original.xcodeproj", isDirectory: true)
+        let firstURL = directory.appendingPathComponent("First.xcodeproj", isDirectory: true)
+        let latestURL = directory.appendingPathComponent("Latest.xcodeproj", isDirectory: true)
+        try FileManager.default.createDirectory(at: originalURL, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: firstURL, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: latestURL, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let project = TrustedProject(name: "Original", kind: .xcodeProject,
+                                     bookmark: try ProjectBookmarkAccess.bookmark(for: originalURL),
+                                     buildSettings: ProjectBuildSettings(scheme: "App", configuration: "Debug"))
+        let store = FirstUpdateResponseGateStore(snapshot: LibrarySnapshot(projects: [project]))
+        let inspector = GatedMultiLocateInspector()
+        let model = await MainActor.run {
+            ProjectLibraryViewModel(store: store, inspector: inspector)
+        }
+        await model.load()
+
+        let firstLocate = Task { await model.locate(project, at: firstURL) }
+        await inspector.waitForInspection(at: firstURL)
+        await inspector.releaseInspection(at: firstURL)
+        await store.waitForFirstUpdate()
+
+        let latestLocate = Task { await model.locate(project, at: latestURL) }
+        await inspector.waitForInspection(at: latestURL)
+        await store.releaseFirstUpdate()
+        let firstResult = await firstLocate.value
+        XCTAssertNil(firstResult)
+        let firstCache = await MainActor.run { model.inspections[project.id] }
+        XCTAssertEqual(firstCache?.schemes.first?.bundleIdentifier, "com.example.first")
+        await inspector.releaseInspection(at: latestURL)
+
+        let latestResult = await latestLocate.value
+        let located = try XCTUnwrap(latestResult)
+        XCTAssertEqual(located.bookmark.displayPath, latestURL.path)
+        let saved = try await store.load().projects[0]
+        XCTAssertEqual(saved.bookmark.displayPath, latestURL.path)
+        let cached = await MainActor.run { model.inspections[project.id] }
+        XCTAssertEqual(cached?.schemes.first?.bundleIdentifier, "com.example.latest")
+    }
+
     func testLocateInspectionCannotBeOverwrittenByEarlierSuspendedLookup() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let oldURL = directory.appendingPathComponent("Old.xcodeproj", isDirectory: true)
@@ -735,6 +814,109 @@ private actor GatedInspectionUpdateRaceInspector: ProjectInspector {
     }
 
     func releaseOldInspection() { oldContinuation?.resume(); oldContinuation = nil }
+}
+
+private actor GatedLocateInspectionInspector: ProjectInspector {
+    private let gatedURL: URL
+    private var continuation: CheckedContinuation<Void, Never>?
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    init(gatedURL: URL) { self.gatedURL = gatedURL }
+
+    func inspect(projectURL: URL, kind: ProjectKind) async throws -> ProjectInspection {
+        if projectURL == gatedURL {
+            await withCheckedContinuation { continuation in
+                self.continuation = continuation
+                waiters.forEach { $0.resume() }
+                waiters.removeAll()
+            }
+            return Self.inspection(bundleIdentifier: "com.example.located")
+        }
+        return Self.inspection(bundleIdentifier: "com.example.original")
+    }
+
+    func waitForInspection(at url: URL) async {
+        guard continuation == nil else { return }
+        await withCheckedContinuation { waiters.append($0) }
+    }
+
+    func releaseInspection(at url: URL) {
+        continuation?.resume()
+        continuation = nil
+    }
+
+    private static func inspection(bundleIdentifier: String) -> ProjectInspection {
+        ProjectInspection(schemes: [SchemeInspection(scheme: "App", configurations: ["Debug"],
+                                                       developmentTeam: nil, bundleIdentifier: bundleIdentifier)])
+    }
+}
+
+private actor GatedMultiLocateInspector: ProjectInspector {
+    private var continuations: [String: CheckedContinuation<Void, Never>] = [:]
+    private var waiters: [String: [CheckedContinuation<Void, Never>]] = [:]
+
+    func inspect(projectURL: URL, kind: ProjectKind) async throws -> ProjectInspection {
+        let key = projectURL.lastPathComponent
+        await withCheckedContinuation { continuation in
+            continuations[key] = continuation
+            waiters.removeValue(forKey: key)?.forEach { $0.resume() }
+        }
+        let bundleIdentifier = switch key {
+        case "First.xcodeproj": "com.example.first"
+        case "Latest.xcodeproj": "com.example.latest"
+        default: "com.example.unknown"
+        }
+        return ProjectInspection(schemes: [SchemeInspection(scheme: "App", configurations: ["Debug"],
+                                                             developmentTeam: nil, bundleIdentifier: bundleIdentifier)])
+    }
+
+    func waitForInspection(at url: URL) async {
+        let key = url.lastPathComponent
+        guard continuations[key] == nil else { return }
+        await withCheckedContinuation { waiters[key, default: []].append($0) }
+    }
+
+    func releaseInspection(at url: URL) {
+        continuations.removeValue(forKey: url.lastPathComponent)?.resume()
+    }
+}
+
+private actor FirstUpdateResponseGateStore: LibraryStore {
+    private var snapshot: LibrarySnapshot
+    private var firstUpdateContinuation: CheckedContinuation<Void, Never>?
+    private var firstUpdateWaiters: [CheckedContinuation<Void, Never>] = []
+    private var didGateFirstUpdate = false
+
+    init(snapshot: LibrarySnapshot) { self.snapshot = snapshot }
+
+    func load() async throws -> LibrarySnapshot { snapshot }
+
+    func save(_ snapshot: LibrarySnapshot) async throws { self.snapshot = snapshot }
+
+    func update(_ mutation: @Sendable (inout LibrarySnapshot) throws -> Void) async throws -> LibrarySnapshot {
+        var latest = snapshot
+        try mutation(&latest)
+        snapshot = latest
+        if !didGateFirstUpdate {
+            didGateFirstUpdate = true
+            await withCheckedContinuation { continuation in
+                firstUpdateContinuation = continuation
+                firstUpdateWaiters.forEach { $0.resume() }
+                firstUpdateWaiters.removeAll()
+            }
+        }
+        return latest
+    }
+
+    func waitForFirstUpdate() async {
+        guard firstUpdateContinuation == nil else { return }
+        await withCheckedContinuation { firstUpdateWaiters.append($0) }
+    }
+
+    func releaseFirstUpdate() {
+        firstUpdateContinuation?.resume()
+        firstUpdateContinuation = nil
+    }
 }
 
 private struct FailedInventoryQueryFixture: DeviceService {

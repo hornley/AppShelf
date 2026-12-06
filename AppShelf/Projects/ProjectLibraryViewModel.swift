@@ -126,9 +126,7 @@ final class ProjectLibraryViewModel: ObservableObject {
     func locate(_ project: TrustedProject, at url: URL) async -> TrustedProject? {
         guard requireLoaded() else { return nil }
         let locateRequest = UUID()
-        guard let expectedProject = snapshot.projects.first(where: { $0.id == project.id }) else { return nil }
-        let expectedBookmark = expectedProject.bookmark
-        let expectedKind = expectedProject.kind
+        guard snapshot.projects.contains(where: { $0.id == project.id }) else { return nil }
         selectionRequests[project.id] = locateRequest
         updateRequests[project.id] = UUID()
         updateFailureOutputs.removeValue(forKey: project.id)
@@ -168,8 +166,7 @@ final class ProjectLibraryViewModel: ObservableObject {
             let updatedInstallation = updated.lastInstallation
             guard !Task.isCancelled,
                   selectionRequests[project.id] == locateRequest,
-                  let latest = snapshot.projects.first(where: { $0.id == project.id }),
-                  sameBookmark(latest.bookmark, expectedBookmark), latest.kind == expectedKind else { return nil }
+                  snapshot.projects.contains(where: { $0.id == project.id }) else { return nil }
             try await mutateLatest { snapshot in
                 guard let index = snapshot.projects.firstIndex(where: { $0.id == project.id }) else { return }
                 snapshot.projects[index].kind = updatedKind
@@ -178,8 +175,7 @@ final class ProjectLibraryViewModel: ObservableObject {
                 snapshot.projects[index].trustedForBuildScripts = updatedTrust
                 snapshot.projects[index].lastInstallation = updatedInstallation
             }
-            guard selectionRequests[project.id] == locateRequest,
-                  let committed = snapshot.projects.first(where: { $0.id == project.id }),
+            guard let committed = snapshot.projects.first(where: { $0.id == project.id }),
                   sameBookmark(committed.bookmark, updatedBookmark), committed.kind == updatedKind else { return nil }
             inspectionRequests[project.id] = UUID()
             inspectionCacheWrites[project.id] = UUID()
@@ -188,6 +184,7 @@ final class ProjectLibraryViewModel: ObservableObject {
             inspections.removeValue(forKey: project.id)
             updateChecks[project.id] = .unknown(nextStep: "Check for Updates to confirm the located project identity.", detail: nil)
             inspections[project.id] = inspection
+            guard selectionRequests[project.id] == locateRequest else { return nil }
             return snapshot.projects.first(where: { $0.id == project.id })
         } catch {
             guard selectionRequests[project.id] == locateRequest else { return nil }
