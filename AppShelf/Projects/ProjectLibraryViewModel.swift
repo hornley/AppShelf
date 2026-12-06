@@ -1,16 +1,54 @@
 import Foundation
 
+enum ProjectUpdateCheckState: Equatable {
+    case checking
+    case updated(bundleIdentifier: String)
+    case unknown(nextStep: String, detail: String?)
+
+    var bundleIdentifier: String? {
+        if case .updated(let identifier) = self { return identifier }
+        return nil
+    }
+}
+
+struct ProjectUpdateCheckRequest: Equatable {
+    let projectID: UUID
+    let bookmark: Data
+    let scheme: String
+    let configuration: String
+    let generation: UUID
+}
+
+struct ProjectUpdateCheckResult {
+    let request: ProjectUpdateCheckRequest
+    let state: ProjectUpdateCheckState?
+    var failureOutput: CommandOutput? = nil
+    var failureProjectPath: String? = nil
+}
+
+struct ProjectLibraryFailure: Identifiable {
+    let id = UUID()
+    let message: String
+    let diagnostic: String
+    let output: CommandOutput?
+    let projectPath: String?
+}
+
 @MainActor
 final class ProjectLibraryViewModel: ObservableObject {
     @Published private(set) var projects: [TrustedProject] = []
     @Published var message: String?
+    @Published private(set) var failure: ProjectLibraryFailure?
     @Published private(set) var inspections: [UUID: ProjectInspection] = [:]
+    @Published private(set) var updateChecks: [UUID: ProjectUpdateCheckState] = [:]
 
     private let store: any LibraryStore
     private let inspector: any ProjectInspector
     private var snapshot = LibrarySnapshot()
     private var hasLoaded = false
     private var selectionRequests: [UUID: UUID] = [:]
+    private var updateRequests: [UUID: UUID] = [:]
+    private var updateFailureOutputs: [UUID: (request: ProjectUpdateCheckRequest, output: CommandOutput?, projectPath: String?)] = [:]
 
     init(store: any LibraryStore = ProjectLibraryStore(), inspector: any ProjectInspector) {
         self.store = store
@@ -19,7 +57,11 @@ final class ProjectLibraryViewModel: ObservableObject {
 
     func load() async {
         do { snapshot = try await store.load(); projects = snapshot.projects; hasLoaded = true }
-        catch { message = error.localizedDescription }
+        catch { recordFailure("AppShelf could not load the project library.", error: error) }
+    }
+
+    func reportLibraryLoadFailure(_ error: Error) {
+        recordFailure("AppShelf could not load the project library.", error: error)
     }
 
     func addProject(at url: URL) async {
@@ -49,19 +91,25 @@ final class ProjectLibraryViewModel: ObservableObject {
                 }
             }
             if inspection.schemes.count > 1 { message = "Choose a scheme in project settings." }
-        } catch { message = error.localizedDescription }
+        } catch { recordFailure("AppShelf could not add this project.", error: error, projectPath: url.path) }
     }
 
-    func remove(_ project: TrustedProject) {
+    func remove(_ project: TrustedProject) async {
         guard requireLoaded() else { return }
-        Task {
-            do { try await mutateLatest { $0.projects.removeAll { $0.id == project.id } } }
-            catch { message = error.localizedDescription }
+        do {
+            try await mutateLatest { $0.projects.removeAll { $0.id == project.id } }
+            updateRequests.removeValue(forKey: project.id)
+            updateFailureOutputs.removeValue(forKey: project.id)
+            updateChecks.removeValue(forKey: project.id)
+            inspections.removeValue(forKey: project.id)
+        } catch {
+            recordFailure("AppShelf could not remove this project.", error: error, projectPath: project.bookmark.displayPath)
         }
     }
 
-    func update(_ project: TrustedProject) async {
-        guard requireLoaded() else { return }
+    @discardableResult
+    func update(_ project: TrustedProject) async -> Bool {
+        guard requireLoaded() else { return false }
         do {
             try await mutateLatest { snapshot in
                 guard let index = snapshot.projects.firstIndex(where: { $0.id == project.id }) else { return }
@@ -69,13 +117,17 @@ final class ProjectLibraryViewModel: ObservableObject {
                 latest.trustedForBuildScripts = project.trustedForBuildScripts
                 snapshot.projects[index] = latest
             }
-        } catch { message = error.localizedDescription }
+            return snapshot.projects.contains { $0.id == project.id && $0.trustedForBuildScripts == project.trustedForBuildScripts }
+        } catch { recordFailure("AppShelf could not save this project’s settings.", error: error, projectPath: project.bookmark.displayPath); return false }
     }
 
     func locate(_ project: TrustedProject, at url: URL) async -> TrustedProject? {
         guard requireLoaded() else { return nil }
         let locateRequest = UUID()
         selectionRequests[project.id] = locateRequest
+        updateRequests[project.id] = UUID()
+        updateFailureOutputs.removeValue(forKey: project.id)
+        updateChecks[project.id] = .unknown(nextStep: "Check for Updates to confirm the located project identity.", detail: nil)
         do {
             let access = url.startAccessingSecurityScopedResource()
             defer { if access { url.stopAccessingSecurityScopedResource() } }
@@ -117,8 +169,15 @@ final class ProjectLibraryViewModel: ObservableObject {
                 snapshot.projects[index].trustedForBuildScripts = updatedTrust
                 snapshot.projects[index].lastInstallation = updatedInstallation
             }
+            updateRequests[project.id] = UUID()
+            updateFailureOutputs.removeValue(forKey: project.id)
+            updateChecks[project.id] = .unknown(nextStep: "Check for Updates to confirm the located project identity.", detail: nil)
             return snapshot.projects.first(where: { $0.id == project.id })
-        } catch { message = error.localizedDescription; return nil }
+        } catch {
+            guard selectionRequests[project.id] == locateRequest else { return nil }
+            recordFailure("AppShelf could not inspect the selected project location.", error: error, projectPath: url.path)
+            return nil
+        }
     }
 
     func inspection(for project: TrustedProject) async -> ProjectInspection? {
@@ -137,7 +196,7 @@ final class ProjectLibraryViewModel: ObservableObject {
                 }
             }
             return result
-        } catch { message = error.localizedDescription; return nil }
+        } catch { recordFailure("AppShelf could not inspect this project.", error: error, projectPath: project.bookmark.displayPath); return nil }
     }
 
     private func mutateLatest(_ mutation: @Sendable (inout LibrarySnapshot) throws -> Void) async throws {
@@ -148,14 +207,18 @@ final class ProjectLibraryViewModel: ObservableObject {
 
     func setSelectedDevice(_ device: DeviceSelection?) async {
         guard requireLoaded() else { return }
+        invalidateUpdateRequests()
         do { try await mutateLatest { $0.selectedDevice = device } }
-        catch { message = error.localizedDescription }
+        catch { recordFailure("AppShelf could not save the selected iPhone.", error: error) }
     }
 
     func select(scheme: String, configuration: String, for project: TrustedProject) async -> TrustedProject? {
         guard let current = snapshot.projects.first(where: { $0.id == project.id }) else { return nil }
         let requestID = UUID()
         selectionRequests[project.id] = requestID
+        updateRequests[project.id] = UUID()
+        updateFailureOutputs.removeValue(forKey: project.id)
+        updateChecks[project.id] = .unknown(nextStep: "Check for Updates to confirm the selected project identity.", detail: nil)
         let team: String?
         if let resolver = inspector as? any ProjectConfigurationTeamResolving {
             do {
@@ -166,7 +229,7 @@ final class ProjectLibraryViewModel: ObservableObject {
                                                           scheme: scheme, configuration: configuration)
             } catch {
                 guard selectionRequests[project.id] == requestID else { return nil }
-                message = error.localizedDescription
+                recordFailure("AppShelf could not inspect this project configuration.", error: error, projectPath: current.bookmark.displayPath)
                 return nil
             }
         } else {
@@ -180,16 +243,120 @@ final class ProjectLibraryViewModel: ObservableObject {
                 snapshot.projects[index].buildSettings.configuration = configuration
                 snapshot.projects[index].buildSettings.developmentTeam = team
             }
-        } catch { message = error.localizedDescription; return nil }
+        } catch { recordFailure("AppShelf could not save this project configuration.", error: error, projectPath: current.bookmark.displayPath); return nil }
+        updateRequests[project.id] = UUID()
+        updateFailureOutputs.removeValue(forKey: project.id)
+        updateChecks[project.id] = .unknown(nextStep: "Check for Updates to confirm the selected project identity.", detail: nil)
         return snapshot.projects.first(where: { $0.id == project.id })
     }
 
     func project(id: UUID) -> TrustedProject? { snapshot.projects.first { $0.id == id } }
 
     func bundleIdentifier(for project: TrustedProject) async -> String? {
-        let inspection = await self.inspection(for: project)
+        if let state = updateChecks[project.id] { return state.bundleIdentifier }
+        let inspection = inspections[project.id]
         let selectedScheme = inspection?.schemes.first(where: { $0.scheme == project.buildSettings.scheme })
         return selectedScheme?.bundleIdentifier(for: project.buildSettings.configuration)
+    }
+
+    func checkForUpdates(_ project: TrustedProject) async -> ProjectUpdateCheckResult {
+        var failureOutput: CommandOutput?
+        var failureProjectPath: String?
+        let requestID = UUID()
+        let request = ProjectUpdateCheckRequest(projectID: project.id, bookmark: project.bookmark.data,
+                                               scheme: project.buildSettings.scheme, configuration: project.buildSettings.configuration,
+                                               generation: requestID)
+        updateRequests[project.id] = requestID
+        updateFailureOutputs.removeValue(forKey: project.id)
+        updateChecks[project.id] = .checking
+        let nextStep = "Open Project Details, correct the selected scheme and configuration, or locate the project again."
+        do {
+            try Task.checkCancellation()
+            let resolved = try ProjectBookmarkAccess.resolve(project.bookmark)
+            failureProjectPath = resolved.url.path
+            let access = resolved.url.startAccessingSecurityScopedResource()
+            defer { if access { resolved.url.stopAccessingSecurityScopedResource() } }
+            let fresh = try await inspector.inspect(projectURL: resolved.url, kind: project.kind)
+            try Task.checkCancellation()
+            guard updateRequests[project.id] == requestID,
+                  let current = snapshot.projects.first(where: { $0.id == project.id }),
+                  current.bookmark.data == request.bookmark,
+                  current.buildSettings.scheme == request.scheme,
+                  current.buildSettings.configuration == request.configuration else { return ProjectUpdateCheckResult(request: request, state: nil) }
+            inspections[project.id] = fresh
+            guard let scheme = fresh.schemes.first(where: { $0.scheme == project.buildSettings.scheme }),
+                  scheme.configurations.contains(project.buildSettings.configuration),
+                  let bundleID = scheme.bundleIdentifier(for: project.buildSettings.configuration), !bundleID.isEmpty else {
+                throw ProjectUpdateCheckError.selectionUnavailable
+            }
+            guard updateRequests[project.id] == requestID,
+                  let current = snapshot.projects.first(where: { $0.id == project.id }),
+                  current.bookmark.data == request.bookmark,
+                  current.buildSettings.scheme == request.scheme,
+                  current.buildSettings.configuration == request.configuration else { return ProjectUpdateCheckResult(request: request, state: nil) }
+            updateChecks[project.id] = .updated(bundleIdentifier: bundleID)
+        } catch {
+            if Task.isCancelled {
+                if updateRequests[project.id] == requestID { updateChecks[project.id] = .unknown(nextStep: "Check for Updates again when ready.", detail: nil) }
+                return ProjectUpdateCheckResult(request: request, state: nil)
+            }
+            guard updateRequests[project.id] == requestID,
+                  let current = snapshot.projects.first(where: { $0.id == project.id }),
+                  current.bookmark.data == request.bookmark,
+                  current.buildSettings.scheme == request.scheme,
+                  current.buildSettings.configuration == request.configuration else { return ProjectUpdateCheckResult(request: request, state: nil) }
+            if !(error is ProjectUpdateCheckError) { inspections.removeValue(forKey: project.id) }
+            failureOutput = (error as? XcodeProjectInspectionError)?.commandOutput
+            updateFailureOutputs[project.id] = (request, failureOutput, failureProjectPath)
+            updateChecks[project.id] = .unknown(nextStep: nextStep, detail: error.localizedDescription)
+        }
+        return ProjectUpdateCheckResult(request: request, state: updateChecks[project.id], failureOutput: failureOutput,
+                                        failureProjectPath: failureProjectPath)
+    }
+
+    func isCurrent(_ request: ProjectUpdateCheckRequest) -> Bool {
+        updateRequests[request.projectID] == request.generation &&
+            snapshot.projects.first(where: { $0.id == request.projectID })?.bookmark.data == request.bookmark &&
+            snapshot.projects.first(where: { $0.id == request.projectID })?.buildSettings.scheme == request.scheme &&
+            snapshot.projects.first(where: { $0.id == request.projectID })?.buildSettings.configuration == request.configuration
+    }
+
+    func currentUpdateRequest(for project: TrustedProject) -> ProjectUpdateCheckRequest? {
+        guard let generation = updateRequests[project.id] else { return nil }
+        return ProjectUpdateCheckRequest(projectID: project.id, bookmark: project.bookmark.data,
+                                         scheme: project.buildSettings.scheme, configuration: project.buildSettings.configuration,
+                                         generation: generation)
+    }
+
+    func failureOutput(for request: ProjectUpdateCheckRequest) -> CommandOutput? {
+        guard isCurrent(request), let retained = updateFailureOutputs[request.projectID], retained.request == request else { return nil }
+        return retained.output
+    }
+
+    func failureProjectPath(for request: ProjectUpdateCheckRequest) -> String? {
+        guard isCurrent(request), let retained = updateFailureOutputs[request.projectID], retained.request == request else { return nil }
+        return retained.projectPath
+    }
+
+    func checkAllProjectsForUpdates() async {
+        if !hasLoaded { await load() }
+        guard hasLoaded else { return }
+        for candidate in projects where candidate.kind == .xcodeProject || candidate.kind == .xcodeWorkspace {
+            guard !Task.isCancelled else { return }
+            guard let current = snapshot.projects.first(where: { $0.id == candidate.id }) else { continue }
+            await checkForUpdates(current)
+            guard !Task.isCancelled else { return }
+        }
+    }
+
+    private func invalidateUpdateRequests() {
+        for project in projects {
+            updateRequests[project.id] = UUID()
+            updateFailureOutputs.removeValue(forKey: project.id)
+            if case .checking? = updateChecks[project.id] {
+                updateChecks[project.id] = .unknown(nextStep: "Check for Updates to confirm the current project identity.", detail: nil)
+            }
+        }
     }
 
     private func requireLoaded() -> Bool {
@@ -200,4 +367,21 @@ final class ProjectLibraryViewModel: ObservableObject {
         return true
     }
 
+    private func recordFailure(_ message: String, error: Error, projectPath: String? = nil) {
+        let inspectionError = error as? XcodeProjectInspectionError
+        let path = projectPath ?? (error as? CocoaError)?.filePath
+        failure = ProjectLibraryFailure(message: message,
+                                        diagnostic: (error as? OperationError)?.diagnostic ?? error.localizedDescription,
+                                        output: inspectionError?.commandOutput ?? (error as? OperationError)?.failureCommandOutput,
+                                        projectPath: path)
+        self.message = message
+    }
+
+}
+
+private enum ProjectUpdateCheckError: LocalizedError {
+    case selectionUnavailable
+    var errorDescription: String? {
+        "The selected scheme or configuration is no longer an eligible iOS app target, or its bundle identifier is empty."
+    }
 }

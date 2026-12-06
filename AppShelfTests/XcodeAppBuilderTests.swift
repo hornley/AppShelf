@@ -50,6 +50,37 @@ final class XcodeAppBuilderTests: XCTestCase {
         XCTAssertEqual(requests.count, 1)
     }
 
+    func testBuildFailureRetainsLongSourcePathUntilContextAwareLogRedaction() async throws {
+        let longProjectPath = URL(fileURLWithPath: "/tmp/" + String(repeating: "p", count: 2100) + ".xcodeproj")
+        let request = builderRequest(projectURL: longProjectPath)
+        let sourcePath = request.projectURL.path
+        let diagnostic = "Compile failed at \(sourcePath)"
+        let settings = #"[{"buildSettings":{"PRODUCT_TYPE":"com.apple.product-type.application","SUPPORTED_PLATFORMS":"iphoneos","FULL_PRODUCT_NAME":"App.app","TARGET_BUILD_DIR":"/tmp/Products"}}]"#
+        let runner = ScriptedCommands([
+            CommandOutput(stdout: settings, stderr: "", terminationStatus: 0),
+            CommandOutput(stdout: "", stderr: diagnostic, terminationStatus: 65)
+        ])
+        let error: OperationError
+        do {
+            _ = try await XcodeAppBuilder(commandRunner: runner).build(request)
+            XCTFail("Expected build failure")
+            return
+        } catch let caught as OperationError {
+            error = caught
+        }
+        XCTAssertEqual(error.diagnostic, diagnostic)
+        XCTAssertTrue(error.localizedDescription.hasPrefix("Xcode could not build the app."))
+
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let logURL = try FailureLogStore(directoryURL: directory).save(operationID: UUID(), stage: .building,
+            error: error, context: FailureLogContext(operationKind: .buildAndInstall, category: .build,
+                commandSummary: .xcodebuild, sensitivePaths: [request.projectURL.path]))
+        let log = try String(contentsOf: logURL, encoding: .utf8)
+        XCTAssertFalse(log.contains(request.projectURL.path))
+        XCTAssertFalse(log.contains(String(repeating: "p", count: 100)))
+        XCTAssertTrue(log.contains("Compile failed at [redacted path]"))
+    }
+
     func testMissingXcodeReportsActionableError() async throws {
         let runner = ScriptedCommands([])
         do {
@@ -60,11 +91,11 @@ final class XcodeAppBuilderTests: XCTestCase {
         XCTAssertTrue(requests.isEmpty)
     }
 
-    private func builderRequest() -> BuildRequest {
+    private func builderRequest(projectURL: URL = URL(fileURLWithPath: "/tmp/project.xcodeproj")) -> BuildRequest {
         let project = TrustedProject(name: "Fixture", kind: .xcodeProject,
-            bookmark: ProjectBookmark(data: Data(), displayPath: "/tmp/project.xcodeproj", isStale: false),
+            bookmark: ProjectBookmark(data: Data(), displayPath: projectURL.path, isStale: false),
             buildSettings: ProjectBuildSettings(scheme: "Fixture", configuration: "Debug"), trustedForBuildScripts: true)
-        return BuildRequest(project: project, projectURL: URL(fileURLWithPath: "/tmp/project.xcodeproj"),
+        return BuildRequest(project: project, projectURL: projectURL,
             derivedDataURL: URL(fileURLWithPath: "/tmp/Derived Data"), destinationDeviceID: "device")
     }
 }

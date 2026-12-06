@@ -1,15 +1,24 @@
 import Foundation
 
 enum XcodeProjectInspectionError: LocalizedError {
-    case commandFailed(String)
-    case noEligibleScheme
-    case ambiguousTargets(scheme: String, targets: [String])
+    case commandFailed(String, CommandOutput? = nil)
+    case noEligibleScheme(CommandOutput? = nil)
+    case ambiguousTargets(scheme: String, targets: [String], output: CommandOutput? = nil)
+
+    var commandOutput: CommandOutput? {
+        switch self {
+        case .commandFailed(_, let output), .noEligibleScheme(let output): output
+        case .ambiguousTargets(_, _, let output): output
+        }
+    }
+
+    var failureLogCategory: FailureErrorCategory { .projectInspection }
 
     var errorDescription: String? {
         switch self {
-        case .commandFailed(let detail): "Xcode could not inspect this project. Check that Xcode is installed and the project opens in Xcode. \(detail)"
+        case .commandFailed(let detail, _): "Xcode could not inspect this project. Check that Xcode is installed and the project opens in Xcode. \(detail)"
         case .noEligibleScheme: "No scheme builds an iOS app. In Xcode, add a shared scheme with one iOS application target, then inspect again."
-        case .ambiguousTargets(let scheme, let targets): "Scheme ‘\(scheme)’ contains multiple iOS app targets (\(targets.joined(separator: ", "))). Create a scheme with one app target."
+        case .ambiguousTargets(let scheme, let targets, _): "Scheme ‘\(scheme)’ contains multiple iOS app targets (\(targets.joined(separator: ", "))). Create a scheme with one app target."
         }
     }
 }
@@ -26,13 +35,17 @@ struct XcodeProjectInspector: ProjectInspector, ProjectConfigurationTeamResolvin
         let containerFlag = kind == .xcodeProject ? "-project" : "-workspace"
         let list = try await run(arguments: ["-list", "-json", containerFlag, projectURL.path])
         let listData = Data(list.stdout.utf8)
-        guard let root = try JSONSerialization.jsonObject(with: listData) as? [String: Any] else {
-            throw XcodeProjectInspectionError.commandFailed("The scheme list was not valid JSON.")
+        var lastOutput = list
+        let parsedList: Any
+        do { parsedList = try JSONSerialization.jsonObject(with: listData) }
+        catch { throw XcodeProjectInspectionError.commandFailed("The scheme list was not valid JSON.", list) }
+        guard let root = parsedList as? [String: Any] else {
+            throw XcodeProjectInspectionError.commandFailed("The scheme list was not valid JSON.", list)
         }
         let key = kind == .xcodeProject ? "project" : "workspace"
         guard let container = root[key] as? [String: Any],
               let schemes = container["schemes"] as? [String], !schemes.isEmpty else {
-            throw XcodeProjectInspectionError.noEligibleScheme
+            throw XcodeProjectInspectionError.noEligibleScheme(list)
         }
         let configurations = (container["configurations"] as? [String]) ?? ["Debug"]
         var eligible = [SchemeInspection]()
@@ -47,8 +60,12 @@ struct XcodeProjectInspector: ProjectInspector, ProjectConfigurationTeamResolvin
             for configuration in configurations {
                 let output = try await run(arguments: ["-showBuildSettings", "-json", "-scheme", scheme,
                                                         "-configuration", configuration, containerFlag, projectURL.path])
-                guard let entries = try JSONSerialization.jsonObject(with: Data(output.stdout.utf8)) as? [[String: Any]] else {
-                    throw XcodeProjectInspectionError.commandFailed("Build settings for scheme \(scheme) were not valid JSON.")
+                lastOutput = output
+                let parsedSettings: Any
+                do { parsedSettings = try JSONSerialization.jsonObject(with: Data(output.stdout.utf8)) }
+                catch { throw XcodeProjectInspectionError.commandFailed("Build settings for scheme \(scheme) were not valid JSON.", output) }
+                guard let entries = parsedSettings as? [[String: Any]] else {
+                    throw XcodeProjectInspectionError.commandFailed("Build settings for scheme \(scheme) were not valid JSON.", output)
                 }
                 let apps = entries.compactMap { entry -> (String, [String: Any])? in
                     guard let name = entry["target"] as? String,
@@ -80,8 +97,8 @@ struct XcodeProjectInspector: ProjectInspector, ProjectConfigurationTeamResolvin
                                                  bundleIdentifiersByConfiguration: bundleIdentifiersByConfiguration))
             }
         }
-        if let ambiguous { throw XcodeProjectInspectionError.ambiguousTargets(scheme: ambiguous.0, targets: ambiguous.1) }
-        guard !eligible.isEmpty else { throw XcodeProjectInspectionError.noEligibleScheme }
+        if let ambiguous { throw XcodeProjectInspectionError.ambiguousTargets(scheme: ambiguous.0, targets: ambiguous.1, output: lastOutput) }
+        guard !eligible.isEmpty else { throw XcodeProjectInspectionError.noEligibleScheme(lastOutput) }
         return ProjectInspection(schemes: eligible)
     }
 
@@ -89,8 +106,11 @@ struct XcodeProjectInspector: ProjectInspector, ProjectConfigurationTeamResolvin
         let flag = kind == .xcodeProject ? "-project" : "-workspace"
         let output = try await run(arguments: ["-showBuildSettings", "-json", "-scheme", scheme,
                                                "-configuration", configuration, flag, projectURL.path])
-        guard let entries = try JSONSerialization.jsonObject(with: Data(output.stdout.utf8)) as? [[String: Any]] else {
-            throw XcodeProjectInspectionError.commandFailed("Build settings for scheme \(scheme) were not valid JSON.")
+        let parsedSettings: Any
+        do { parsedSettings = try JSONSerialization.jsonObject(with: Data(output.stdout.utf8)) }
+        catch { throw XcodeProjectInspectionError.commandFailed("Build settings for scheme \(scheme) were not valid JSON.", output) }
+        guard let entries = parsedSettings as? [[String: Any]] else {
+            throw XcodeProjectInspectionError.commandFailed("Build settings for scheme \(scheme) were not valid JSON.", output)
         }
         let apps = entries.compactMap { entry -> [String: Any]? in
             guard let settings = entry["buildSettings"] as? [String: Any],
@@ -99,8 +119,8 @@ struct XcodeProjectInspector: ProjectInspector, ProjectConfigurationTeamResolvin
             return settings
         }
         guard apps.count == 1 else {
-            if apps.count > 1 { throw XcodeProjectInspectionError.ambiguousTargets(scheme: scheme, targets: apps.compactMap { $0["TARGET_NAME"] as? String }) }
-            throw XcodeProjectInspectionError.noEligibleScheme
+            if apps.count > 1 { throw XcodeProjectInspectionError.ambiguousTargets(scheme: scheme, targets: apps.compactMap { $0["TARGET_NAME"] as? String }, output: output) }
+            throw XcodeProjectInspectionError.noEligibleScheme(output)
         }
         return apps[0]["DEVELOPMENT_TEAM"] as? String
     }
@@ -110,7 +130,7 @@ struct XcodeProjectInspector: ProjectInspector, ProjectConfigurationTeamResolvin
             let result = try await commandRunner.run(CommandRequest(executableURL: xcodebuildURL, arguments: arguments,
                                                                     workingDirectory: URL(fileURLWithPath: "/")))
             guard result.terminationStatus == 0 else {
-                throw XcodeProjectInspectionError.commandFailed(result.stderr.isEmpty ? result.stdout : result.stderr)
+                throw XcodeProjectInspectionError.commandFailed(result.stderr.isEmpty ? result.stdout : result.stderr, result)
             }
             return result
         } catch let error as XcodeProjectInspectionError { throw error }

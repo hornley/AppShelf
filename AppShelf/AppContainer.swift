@@ -44,7 +44,7 @@ final class AppContainer: ObservableObject {
             devices = DevicePickerViewModel(service: deviceService,
                                             devices: snapshot.selectedDevice.map { [$0] } ?? [],
                                             selectedDeviceID: snapshot.selectedDevice?.id)
-        } catch { projects.message = error.localizedDescription }
+        } catch { projects.reportLibraryLoadFailure(error) }
         await devices.refresh()
         await persistDeviceSelection()
     }
@@ -62,13 +62,13 @@ final class AppContainer: ObservableObject {
     }
 
     /// Writes local redacted details for UI failures that occur outside a build operation.
-    func saveDiagnosticLog(stage: OperationStage, message: String, detail: String?) async -> String? {
+    func saveDiagnosticLog(stage: OperationStage, message: String, detail: String?, commandOutput: CommandOutput? = nil,
+                           context: FailureLogContext) async -> String? {
         let operationID = UUID()
         let logStore = failureLogStore
         return await Task.detached(priority: .utility) {
-            let output = detail.map { CommandOutput(stdout: "", stderr: $0, terminationStatus: 1) }
             return try? logStore.save(operationID: operationID, stage: stage,
-                                      message: message, commandOutput: output).path
+                                      message: message, commandOutput: commandOutput, diagnostic: detail, context: context).path
         }.value
     }
 
