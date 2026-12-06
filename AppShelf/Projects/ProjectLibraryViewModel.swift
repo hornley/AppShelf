@@ -129,13 +129,11 @@ final class ProjectLibraryViewModel: ObservableObject {
         guard let expectedProject = snapshot.projects.first(where: { $0.id == project.id }) else { return nil }
         let expectedBookmark = expectedProject.bookmark
         let expectedKind = expectedProject.kind
-        let cacheWriteRequest = UUID()
         selectionRequests[project.id] = locateRequest
         updateRequests[project.id] = UUID()
         updateFailureOutputs.removeValue(forKey: project.id)
         updateChecks[project.id] = .unknown(nextStep: "Check for Updates to confirm the located project identity.", detail: nil)
         inspectionRequests[project.id] = UUID()
-        inspectionCacheWrites[project.id] = cacheWriteRequest
         do {
             let access = url.startAccessingSecurityScopedResource()
             defer { if access { url.stopAccessingSecurityScopedResource() } }
@@ -170,10 +168,8 @@ final class ProjectLibraryViewModel: ObservableObject {
             let updatedInstallation = updated.lastInstallation
             guard !Task.isCancelled,
                   selectionRequests[project.id] == locateRequest,
-                  inspectionCacheWrites[project.id] == cacheWriteRequest,
                   let latest = snapshot.projects.first(where: { $0.id == project.id }),
                   sameBookmark(latest.bookmark, expectedBookmark), latest.kind == expectedKind else { return nil }
-            inspections[project.id] = inspection
             try await mutateLatest { snapshot in
                 guard let index = snapshot.projects.firstIndex(where: { $0.id == project.id }) else { return }
                 snapshot.projects[index].kind = updatedKind
@@ -182,9 +178,16 @@ final class ProjectLibraryViewModel: ObservableObject {
                 snapshot.projects[index].trustedForBuildScripts = updatedTrust
                 snapshot.projects[index].lastInstallation = updatedInstallation
             }
+            guard selectionRequests[project.id] == locateRequest,
+                  let committed = snapshot.projects.first(where: { $0.id == project.id }),
+                  sameBookmark(committed.bookmark, updatedBookmark), committed.kind == updatedKind else { return nil }
+            inspectionRequests[project.id] = UUID()
+            inspectionCacheWrites[project.id] = UUID()
             updateRequests[project.id] = UUID()
             updateFailureOutputs.removeValue(forKey: project.id)
+            inspections.removeValue(forKey: project.id)
             updateChecks[project.id] = .unknown(nextStep: "Check for Updates to confirm the located project identity.", detail: nil)
+            inspections[project.id] = inspection
             return snapshot.projects.first(where: { $0.id == project.id })
         } catch {
             guard selectionRequests[project.id] == locateRequest else { return nil }

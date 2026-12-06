@@ -412,7 +412,7 @@ final class ProjectLibraryStoreTests: XCTestCase {
         XCTAssertEqual(cached?.schemes.first?.bundleIdentifier, "com.example.fresh")
     }
 
-    func testUpdateCheckCacheCannotBeOverwrittenByEarlierLocate() async throws {
+    func testUpdateCheckFinishingDuringLocateDoesNotCancelRelocation() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let projectURL = directory.appendingPathComponent("App.xcodeproj", isDirectory: true)
         let locatedURL = directory.appendingPathComponent("Located.xcodeproj", isDirectory: true)
@@ -437,12 +437,13 @@ final class ProjectLibraryStoreTests: XCTestCase {
 
         await inspector.releaseOldInspection()
         let locateResult = await locate.value
-        XCTAssertNil(locateResult)
+        let located = try XCTUnwrap(locateResult)
+        XCTAssertEqual(located.bookmark.displayPath, locatedURL.path)
 
         let cached = await MainActor.run { model.inspections[project.id] }
-        XCTAssertEqual(cached?.schemes.first?.bundleIdentifier, "com.example.fresh")
+        XCTAssertEqual(cached?.schemes.first?.bundleIdentifier, "com.example.located")
         let current = await MainActor.run { model.projects.first }
-        XCTAssertEqual(current?.bookmark.displayPath, projectURL.path)
+        XCTAssertEqual(current?.bookmark.displayPath, locatedURL.path)
     }
 
     func testLocateDifferentProjectClearsTrustAndInstallationProvenance() async throws {
@@ -719,8 +720,10 @@ private actor GatedInspectionUpdateRaceInspector: ProjectInspector {
                 waiters.forEach { $0.resume() }
                 waiters.removeAll()
             }
+            let bundleIdentifier = projectURL.lastPathComponent == "Located.xcodeproj"
+                ? "com.example.located" : "com.example.stale"
             return ProjectInspection(schemes: [SchemeInspection(scheme: "App", configurations: ["Debug"],
-                                                                 developmentTeam: nil, bundleIdentifier: "com.example.stale")])
+                                                                 developmentTeam: nil, bundleIdentifier: bundleIdentifier)])
         }
         return ProjectInspection(schemes: [SchemeInspection(scheme: "App", configurations: ["Debug"],
                                                              developmentTeam: nil, bundleIdentifier: "com.example.fresh")])
