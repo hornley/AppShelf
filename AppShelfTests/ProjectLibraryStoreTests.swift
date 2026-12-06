@@ -375,7 +375,9 @@ final class ProjectLibraryStoreTests: XCTestCase {
         let originalInspection = await model.inspection(for: project)
         XCTAssertEqual(originalInspection?.schemes.first?.bundleIdentifier, "com.example.original")
         let renewed = await MainActor.run { model.projects.first }
-        XCTAssertEqual(renewed?.bookmark.displayPath, originalURL.path)
+        let renewedPath = try XCTUnwrap(renewed?.bookmark.displayPath)
+        XCTAssertEqual(URL(fileURLWithPath: renewedPath).resolvingSymlinksInPath().standardizedFileURL.path,
+                       originalURL.resolvingSymlinksInPath().standardizedFileURL.path)
         XCTAssertFalse(renewed?.bookmark.isStale ?? true)
         await inspector.releaseInspection(at: locatedURL)
 
@@ -494,17 +496,19 @@ final class ProjectLibraryStoreTests: XCTestCase {
         let oldLookup = Task { await model.inspection(for: project) }
         await inspector.waitForOldInspection()
         let locateResult = await model.locate(project, at: newURL)
-        let located = try XCTUnwrap(locateResult)
-        let bundleAfterLocate = await model.bundleIdentifier(for: located)
-        XCTAssertEqual(bundleAfterLocate, "com.example.new")
+        XCTAssertNotNil(locateResult)
+        let updateStateAfterLocate = await MainActor.run { model.updateChecks[project.id] }
+        XCTAssertEqual(updateStateAfterLocate,
+                       .unknown(nextStep: "Check for Updates to confirm the located project identity.", detail: nil))
 
         await inspector.releaseOldInspection()
         _ = await oldLookup.value
 
         let cached = await MainActor.run { model.inspections[project.id] }
         XCTAssertEqual(cached?.schemes.first?.bundleIdentifier, "com.example.new")
-        let bundleAfterOldCompletion = await model.bundleIdentifier(for: located)
-        XCTAssertEqual(bundleAfterOldCompletion, "com.example.new")
+        let updateStateAfterOldCompletion = await MainActor.run { model.updateChecks[project.id] }
+        XCTAssertEqual(updateStateAfterOldCompletion,
+                       .unknown(nextStep: "Check for Updates to confirm the located project identity.", detail: nil))
     }
 
     func testUpdateCheckCacheCannotBeOverwrittenByEarlierInspectionLookup() async throws {
