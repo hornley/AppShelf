@@ -40,13 +40,13 @@ struct InstalledAppsView: View {
     let device: DeviceSelection?
     let observation: InstalledAppsObservation?
     let isRefreshing: Bool
-    var managedBundleIDs: Set<String> = []
-    @Binding var selectedBundleID: String?
+    let selectedBundleID: String?
+    let onSelectApp: (InstalledApp) -> Void
     let onRefresh: () -> Void
 
-    static func visibleApps(_ apps: [InstalledApp], managedBundleIDs: Set<String>) -> [InstalledApp] {
+    static func visibleApps(_ apps: [InstalledApp]) -> [InstalledApp] {
         var seen = Set<String>()
-        return apps.filter { !managedBundleIDs.contains($0.bundleID) && seen.insert($0.bundleID).inserted }
+        return apps.filter { seen.insert($0.bundleID).inserted }
     }
 
     var body: some View {
@@ -65,7 +65,7 @@ struct InstalledAppsView: View {
                 if device != nil {
                     if let source = observation {
                         let observation = source.refreshed(at: timeline.date)
-                        let apps = Self.visibleApps(observation.apps, managedBundleIDs: managedBundleIDs)
+                        let apps = Self.visibleApps(observation.apps)
                         VStack(alignment: .leading, spacing: 2) {
                             Text("\(Set(observation.apps.map(\.bundleID)).count) of 3 slots · \(observation.label)")
                                 .font(.caption).foregroundStyle(observation.isCurrent ? Color.secondary : Color.orange)
@@ -73,13 +73,13 @@ struct InstalledAppsView: View {
                                 .font(.caption2).foregroundStyle(.secondary)
                         }
                         if apps.isEmpty {
-                            Text("No unmanaged apps observed").font(.caption).foregroundStyle(.secondary)
+                            Text("No apps observed").font(.caption).foregroundStyle(.secondary)
                         }
                         ScrollView {
                         LazyVStack(alignment: .leading, spacing: 2) {
                         ForEach(apps, id: \.bundleID) { app in
                             Button {
-                                selectedBundleID = app.bundleID
+                                onSelectApp(app)
                             } label: {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(app.displayName?.isEmpty == false ? app.displayName! : app.bundleID).lineLimit(1)

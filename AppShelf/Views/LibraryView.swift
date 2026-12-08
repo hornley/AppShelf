@@ -59,11 +59,36 @@ struct InstalledAppsRefreshFlow {
     }
 }
 
+struct LibrarySelectionState: Equatable {
+    private(set) var selectedProjectID: UUID?
+    private(set) var selectedAppBundleID: String?
+    private(set) var inspectedIdentities: [UUID: String] = [:]
+
+    mutating func selectProject(_ id: UUID) {
+        selectedProjectID = id
+        selectedAppBundleID = nil
+    }
+
+    mutating func selectApp(_ bundleID: String, projects: [TrustedProject]) {
+        selectedAppBundleID = bundleID
+        selectedProjectID = matchingProjectID(for: bundleID, projects: projects)
+    }
+
+    mutating func receiveInspectedIdentities(_ identities: [UUID: String], projects: [TrustedProject]) {
+        inspectedIdentities = identities
+        guard let selectedAppBundleID else { return }
+        selectedProjectID = matchingProjectID(for: selectedAppBundleID, projects: projects)
+    }
+
+    func matchingProjectID(for bundleID: String, projects: [TrustedProject]) -> UUID? {
+        projects.first { inspectedIdentities[$0.id] == bundleID }?.id
+    }
+}
+
 struct LibraryView: View {
     @ObservedObject var container: AppContainer
     @ObservedObject private var projectModel: ProjectLibraryViewModel
-    @State private var selectedProjectID: UUID?
-    @State private var selectedAppBundleID: String?
+    @State private var selection = LibrarySelectionState()
     @State private var projectBundleIdentifiers: [UUID: String] = [:]
     @State private var settingsProject: TrustedProject?
     @State private var runningProjectID: UUID?
@@ -94,10 +119,15 @@ struct LibraryView: View {
     }
 
     private var deviceModel: DevicePickerViewModel { container.devices }
-    private var selectedProject: TrustedProject? { projectModel.projects.first { $0.id == selectedProjectID } }
+    private var selectedProject: TrustedProject? { projectModel.projects.first { $0.id == selection.selectedProjectID } }
     private var selectedInstalledApp: InstalledApp? {
-        guard let selectedAppBundleID, !Set(projectBundleIdentifiers.values).contains(selectedAppBundleID) else { return nil }
-        return inventory?.apps.first { $0.bundleID == selectedAppBundleID }
+        guard let bundleID = selection.selectedAppBundleID,
+              selection.matchingProjectID(for: bundleID, projects: projectModel.projects) == nil else { return nil }
+        return inventory?.apps.first { $0.bundleID == bundleID }
+    }
+
+    private func selectInstalledApp(_ app: InstalledApp) {
+        selection.selectApp(app.bundleID, projects: projectModel.projects)
     }
 
     private func projectAttention(_ project: TrustedProject) -> Bool {
@@ -140,7 +170,7 @@ struct LibraryView: View {
                         Text(failed.message).foregroundStyle(.secondary)
                         Button("Show Details") { revealLog(path: failed.failureLogPath) }
                             .disabled(failed.failureLogPath == nil)
-                        Button("Open Project") { selectedProjectID = project.id; selectedAppBundleID = nil }
+                        Button("Open Project") { selection.selectProject(project.id) }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -220,16 +250,15 @@ struct LibraryView: View {
                 Divider()
                 InstalledAppsView(device: deviceModel.selectedDevice, observation: inventory,
                                   isRefreshing: inventoryRefreshFlow.isRefreshing || recoveryPending,
-                                  managedBundleIDs: Set(projectBundleIdentifiers.values),
-                                  selectedBundleID: $selectedAppBundleID,
+                                  selectedBundleID: selection.selectedAppBundleID,
+                                  onSelectApp: selectInstalledApp,
                                   onRefresh: { Task { await refreshInstalledApps(showAlert: true) } })
                 List {
                     Section("Projects") {
                         ForEach(projectModel.projects) { project in
                             TimelineView(.periodic(from: .now, by: 10)) { timeline in
                                 Button {
-                                    selectedProjectID = project.id
-                                    selectedAppBundleID = nil
+                                    selection.selectProject(project.id)
                                 } label: {
                                     HStack {
                                         Label(project.name, systemImage: "hammer.circle")
@@ -239,8 +268,8 @@ struct LibraryView: View {
                                     }
                                 }
                                 .buttonStyle(.plain)
-                                .listRowBackground(selectedProjectID == project.id ? Color.accentColor.opacity(0.15) : nil)
-                                .contextMenu { Button("Remove Project", role: .destructive) { selectedProjectID = project.id; removeSelected() } }
+                                .listRowBackground(selection.selectedProjectID == project.id ? Color.accentColor.opacity(0.15) : nil)
+                                .contextMenu { Button("Remove Project", role: .destructive) { selection.selectProject(project.id); removeSelected() } }
                             }
                         }
                     }
@@ -334,20 +363,25 @@ struct LibraryView: View {
                 await projectModel.checkAllProjectsForUpdates()
             }
         }
-        .onChange(of: selectedAppBundleID) { _, newValue in
-            if newValue != nil { selectedProjectID = nil }
+        .onChange(of: selection.inspectedIdentities) { _, identifiers in
+            selection.receiveInspectedIdentities(identifiers, projects: projectModel.projects)
         }
         .task(id: projectModel.projects.map { "\($0.id)-\($0.bookmark.displayPath)-\($0.bookmark.data.base64EncodedString())-\($0.buildSettings.scheme)-\($0.buildSettings.configuration)-\(String(describing: projectModel.updateChecks[$0.id]))-\(String(describing: projectModel.inspections[$0.id]))" }.joined()) {
             var identifiers: [UUID: String] = [:]
+            var inspectedIdentifiers: [UUID: String] = [:]
             for project in projectModel.projects {
                 let inspectedBundleID = await projectModel.bundleIdentifier(for: project)
                 guard !Task.isCancelled else { return }
+                if let inspectedBundleID {
+                    inspectedIdentifiers[project.id] = inspectedBundleID
+                }
                 if let bundleID = inspectedBundleID ?? project.lastInstallation?.bundleID {
                     identifiers[project.id] = bundleID
                 }
             }
             guard !Task.isCancelled else { return }
             projectBundleIdentifiers = identifiers
+            selection.receiveInspectedIdentities(inspectedIdentifiers, projects: projectModel.projects)
         }
         .onChange(of: deviceModel.selectedDeviceID) { _, _ in
             cancelRecoveryWork()
@@ -524,7 +558,7 @@ struct LibraryView: View {
         if recoveryPending { recoveryTask?.cancel() }
         Task { await container.coordinator.cancel(operationID: activeOperationID) }
     }
-    private func removeSelected() { guard runningProjectID == nil, !recoveryPending, let id = selectedProjectID, let project = container.projects.projects.first(where: { $0.id == id }) else { return }; Task { await container.projects.remove(project) } }
+    private func removeSelected() { guard runningProjectID == nil, !recoveryPending, let id = selection.selectedProjectID, let project = container.projects.projects.first(where: { $0.id == id }) else { return }; Task { await container.projects.remove(project) } }
     private func revealLog(path explicitPath: String? = nil) {
         guard let path = explicitPath ?? container.lastOperation?.failureLogPath else { return }
         NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])

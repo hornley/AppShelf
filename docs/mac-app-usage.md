@@ -21,7 +21,7 @@ AppShelf rechecks imported project settings when the library opens and every 60 
 
 Choose a paired iPhone in the sidebar and use its refresh control to update device and installed-app observations. AppShelf displays the latest observed connection and inventory time; stale inventory is labeled as last observed. Select a managed project to see its status and actions. **Renew & Install** is the primary action; **Build & Install** is in the more-actions menu. **Open** launches the last AppShelf-verified install. Cancel remains available during an active build or install workflow; a stopped build does not proceed to installation.
 
-The **On this iPhone** sidebar list shows apps found in the selected phone's inventory, excluding bundle IDs already represented by managed projects. Select an unmanaged app to see its bundle ID and choose **Open**. AppShelf checks the selected phone's current inventory again before launch; if the app is no longer installed, it stops. AppShelf cannot rebuild or renew that app without its Xcode project. Project status derives only from the selected phone's inventory; another phone's inventory is never used.
+The **On this iPhone** sidebar list shows each unique app found in the selected phone's inventory, including apps represented by managed projects. Select a managed app to open its project details. Select an unmanaged app to see its bundle ID and choose **Open**. AppShelf checks the selected phone's current inventory again before launch; if the app is no longer installed, it stops. AppShelf cannot rebuild or renew an unmanaged app without its Xcode project. Project status derives only from the selected phone's inventory; another phone's inventory is never used.
 
 ## Expiry and installation records
 
