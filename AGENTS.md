@@ -24,3 +24,4 @@ The project targets macOS 26.0 and uses Swift 6, SwiftUI, Foundation, and XCTest
 - Imported projects require explicit trust because Xcode build scripts can run. A failure or cancellation must not continue to installation.
 - The public GitHub repository is `hornley/AppShelf`, with `main` as the default branch. No CI workflows or deployment target are defined. Preserve untracked user files. Do not stage, commit, push, create issues/PRs, merge, or deploy without a new explicit request.
 - Follow the approved plan and the `workflow-implementation` skill for implementation. Keep code changes delegated to the assigned implementation worker; route fixes through a bounded delegated task. Run the plan's checks on the integrated result.
+- Do not write code comments or docstrings in source code, tests, scripts, configuration, or generated code. This includes inline, block, documentation, TODO, and FIXME comments.
