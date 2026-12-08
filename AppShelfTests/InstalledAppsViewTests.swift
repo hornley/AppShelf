@@ -170,12 +170,88 @@ final class InstalledAppsViewTests: XCTestCase {
                                                      pendingRequest: sameOperationRequest, operationActive: true))
     }
 
-    func testInventoryHidesManagedProjectsAndDuplicateBundleIDs() {
-        let apps = [app, InstalledApp(bundleID: app.bundleID, displayName: "Duplicate"),
-                    InstalledApp(bundleID: "outside.app", displayName: "Outside")]
-        XCTAssertEqual(InstalledAppsView.visibleApps(apps, managedBundleIDs: [app.bundleID]),
-                       [InstalledApp(bundleID: "outside.app", displayName: "Outside")])
-        XCTAssertEqual(InstalledAppsView.visibleApps(apps, managedBundleIDs: []),
-                       [app, InstalledApp(bundleID: "outside.app", displayName: "Outside")])
+    func testInventoryShowsManagedAppsAndDeduplicatesBundleIDs() {
+        let duplicate = InstalledApp(bundleID: app.bundleID, displayName: "Duplicate")
+        let outside = InstalledApp(bundleID: "outside.app", displayName: "Outside")
+
+        XCTAssertEqual(InstalledAppsView.visibleApps([app, duplicate, outside]), [app, outside])
+    }
+
+    func testManagedAppSelectionResolvesProjectInLibraryOrder() {
+        let firstID = UUID()
+        let secondID = UUID()
+        let first = TrustedProject(id: firstID, name: "First", kind: .xcodeProject,
+                                   bookmark: ProjectBookmark(data: Data(), displayPath: "/First.xcodeproj", isStale: false),
+                                   buildSettings: ProjectBuildSettings(scheme: "App", configuration: "Debug", developmentTeam: nil))
+        let second = TrustedProject(id: secondID, name: "Second", kind: .xcodeProject,
+                                    bookmark: ProjectBookmark(data: Data(), displayPath: "/Second.xcodeproj", isStale: false),
+                                    buildSettings: ProjectBuildSettings(scheme: "App", configuration: "Debug", developmentTeam: nil))
+        let projects = [first, second]
+        let identifiers = [firstID: app.bundleID, secondID: app.bundleID]
+
+        var state = LibrarySelectionState()
+        state.receiveInspectedIdentities(identifiers, projects: projects)
+
+        XCTAssertEqual(state.matchingProjectID(for: app.bundleID, projects: projects), firstID)
+        XCTAssertNil(state.matchingProjectID(for: "outside.app", projects: projects))
+    }
+
+    func testManagedAppSelectionResolvesWhenProjectIdentityArrivesLater() {
+        let project = makeProject(name: "Fixture")
+        var state = LibrarySelectionState()
+
+        state.selectApp(app.bundleID, projects: [project])
+        XCTAssertEqual(state.selectedAppBundleID, app.bundleID)
+        XCTAssertNil(state.selectedProjectID)
+
+        state.receiveInspectedIdentities([project.id: app.bundleID], projects: [project])
+        XCTAssertEqual(state.selectedProjectID, project.id)
+    }
+
+    func testDelayedManagedIdentityDoesNotOverrideExplicitProjectSelection() {
+        let matchedProject = makeProject(name: "Matched")
+        let explicitlySelectedProject = makeProject(name: "Selected")
+        var state = LibrarySelectionState()
+
+        state.selectApp(app.bundleID, projects: [matchedProject, explicitlySelectedProject])
+        state.selectProject(explicitlySelectedProject.id)
+        XCTAssertNil(state.selectedAppBundleID)
+
+        state.receiveInspectedIdentities([matchedProject.id: app.bundleID],
+                                         projects: [matchedProject, explicitlySelectedProject])
+
+        XCTAssertEqual(state.selectedProjectID, explicitlySelectedProject.id)
+    }
+
+    func testSelectingAppTakesPrecedenceAndRoutesOnlyOnCurrentInspectedIdentity() {
+        let project = makeProject(name: "Fixture")
+        var state = LibrarySelectionState()
+        state.receiveInspectedIdentities([project.id: "different.app"], projects: [project])
+        state.selectProject(project.id)
+
+        state.selectApp(app.bundleID, projects: [project])
+
+        XCTAssertEqual(state.selectedAppBundleID, app.bundleID)
+        XCTAssertNil(state.selectedProjectID)
+
+        state.receiveInspectedIdentities([project.id: app.bundleID], projects: [project])
+        XCTAssertEqual(state.selectedProjectID, project.id)
+    }
+
+    func testLastInstallationIdentityDoesNotRouteInstalledAppAsManaged() {
+        var project = makeProject(name: "Fixture")
+        project.lastInstallation = InstallationProvenance(deviceID: selectedDeviceID, bundleID: app.bundleID,
+            artifactSHA256: "digest", embeddedProfileExpiry: nil, installedAt: .now, lastObservedAt: .now)
+        var state = LibrarySelectionState()
+        state.selectApp(app.bundleID, projects: [project])
+
+        XCTAssertNil(state.selectedProjectID)
+        XCTAssertNil(state.matchingProjectID(for: app.bundleID, projects: [project]))
+    }
+
+    private func makeProject(name: String) -> TrustedProject {
+        TrustedProject(name: name, kind: .xcodeProject,
+                       bookmark: ProjectBookmark(data: Data(), displayPath: "/\(name).xcodeproj", isStale: false),
+                       buildSettings: ProjectBuildSettings(scheme: "App", configuration: "Debug"))
     }
 }
