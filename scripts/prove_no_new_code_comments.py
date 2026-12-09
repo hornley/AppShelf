@@ -18,6 +18,7 @@ cases = {
     "swift": ('let value = "https://example.test/#fragment"\n', '// added comment\n'),
     "shell": ('printf "https://example.test/#fragment"\n', '$(echo "quoted"; # actual nested comment\n true)\n'),
     "yaml": ('value: "https://example.test/#fragment"\n', "value: O'Brien # added comment\n"),
+    "pbxproj": ('path = "https://example.test/a/*not-comment*//still-text";\n', 'path = value; /* added comment */\n'),
 }
 
 for language, (safe, bad) in cases.items():
@@ -35,6 +36,16 @@ new_shebang = gate.findings_for("#!/usr/bin/env bash\nprintf 'ready'\n", "shell"
 assert new_shebang == [(1, "syntax directive")], new_shebang
 yaml_edge = "value: O'Brien # real comment\nblock: | # marker comment\n  # block content\nplain: this # trailing comment\n"
 assert len(gate.findings_for(yaml_edge, "yaml")) == 3
+pbxproj_edge = 'path = "https://example.test/a/*not-comment*//still-text/\\\"quoted";\n/* first line\nsecond line */\n'
+pbxproj_findings = gate.findings_for(pbxproj_edge, "pbxproj")
+assert pbxproj_findings == [(2, "comment"), (3, "comment")], pbxproj_findings
+assert not gate.findings_for('path = "https://example.test/a/*not-comment*//still-text";\n', "pbxproj")
+try:
+    gate.findings_for("path = value; /* unterminated\n", "pbxproj")
+except ValueError:
+    pass
+else:
+    raise AssertionError("unterminated PBX comment was accepted")
 python_docstring = '"""Module documentation."""\n\ndef function():\n    """Function documentation."""\n    return "https://example.test/#fragment"\n'
 python_findings = gate.findings_for(python_docstring, "python")
 assert python_findings == [(1, "docstring"), (4, "docstring")], python_findings
@@ -116,6 +127,39 @@ with tempfile.TemporaryDirectory(prefix="comment-gate-proof-") as temporary:
     result = gate_run(syntax, 1, "new shell shebang")
     assert "syntax directive" in result.stderr, result.stderr
 
+    pbxproj_safe = temp_root / "pbxproj-safe"
+    pbxproj_safe.mkdir()
+    make_repo(pbxproj_safe)
+    commit_base(pbxproj_safe, {"README.md": "proof fixture\n"})
+    pbxproj_path = pbxproj_safe / "project.pbxproj"
+    pbxproj_path.write_text('path = "https://example.test/a/*not-comment*//still-text";\n')
+    gate_run(pbxproj_safe, 0, "PBX comment-like strings")
+
+    pbxproj_comments = temp_root / "pbxproj-comments"
+    pbxproj_comments.mkdir()
+    make_repo(pbxproj_comments)
+    commit_base(pbxproj_comments, {"README.md": "proof fixture\n"})
+    pbxproj_path = pbxproj_comments / "project.pbxproj"
+    pbxproj_path.write_text('path = value; /* first line\nadded comment line\n*/\n')
+    gate_run(pbxproj_comments, 1, "new PBX multiline comment")
+
+    pbxproj_line_comment = temp_root / "pbxproj-line-comment"
+    pbxproj_line_comment.mkdir()
+    make_repo(pbxproj_line_comment)
+    commit_base(pbxproj_line_comment, {"README.md": "proof fixture\n"})
+    (pbxproj_line_comment / "project.pbxproj").write_text("path = value; // added line comment\n")
+    gate_run(pbxproj_line_comment, 1, "new PBX line comment")
+
+    pbxproj_renamed = temp_root / "pbxproj-renamed"
+    pbxproj_renamed.mkdir()
+    make_repo(pbxproj_renamed)
+    commit_base(pbxproj_renamed, {"old.pbxproj": 'path = value; /* legacy\ncomment */\n'})
+    run("git", "mv", "old.pbxproj", "new.pbxproj", cwd=pbxproj_renamed)
+    (pbxproj_renamed / "new.pbxproj").write_text('path = value; /* legacy\ncomment */\nnewPath = value;\n')
+    gate_run(pbxproj_renamed, 0, "PBX rename preserving legacy comments")
+    (pbxproj_renamed / "new.pbxproj").write_text('path = value; /* legacy\nadded comment */\n')
+    gate_run(pbxproj_renamed, 1, "PBX rename with added comment")
+
     tracked_baseline = temp_root / "tracked-baseline"
     tracked_baseline.mkdir()
     make_repo(tracked_baseline)
@@ -141,4 +185,4 @@ with tempfile.TemporaryDirectory(prefix="comment-gate-proof-") as temporary:
     gate_run(tracked_baseline, 1, "tracked baseline content with added comment", tracked_base)
     gate.ROOT = gate_root
 
-print("Comment-gate proof passed: Python, Swift, shell, YAML, docstrings, multiline comments, strings/URLs, shell substitutions and heredocs, YAML scalars, shebangs, additions, renames, generated sources, and legacy-comment preservation.")
+print("Comment-gate proof passed: Python, Swift, shell, YAML, PBX project files, docstrings, multiline comments, strings/URLs, shell substitutions and heredocs, YAML scalars, shebangs, additions, renames, generated sources, and legacy-comment preservation.")

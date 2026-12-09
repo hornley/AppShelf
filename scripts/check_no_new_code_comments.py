@@ -16,7 +16,7 @@ import tree_sitter_yaml
 
 
 ROOT = Path(__file__).resolve().parent.parent
-SUPPORTED = {".swift": "swift", ".py": "python", ".sh": "shell", ".yml": "yaml", ".yaml": "yaml"}
+SUPPORTED = {".swift": "swift", ".py": "python", ".sh": "shell", ".yml": "yaml", ".yaml": "yaml", ".pbxproj": "pbxproj"}
 NON_CODE = {".md", ".txt", ".json", ".plist", ".strings", ".xcworkspacedata", ".png", ".jpg", ".jpeg", ".pdf", ".svg", ".xcassets"}
 LOCAL_UNTRACKED_BASELINE = {
     ".agents/skills/verify-appshelf/SKILL.md": "b1141b10a228d7517613b1cac3723b65da7f2256c4359f73d6b98fa1de970e7f",
@@ -128,9 +128,65 @@ def yaml_findings(source):
     return tree_findings(source, "yaml")
 
 
+def pbxproj_findings(source):
+    findings = set()
+    index = 0
+    line = 1
+    in_string = False
+    escaped = False
+    in_block_comment = False
+    while index < len(source):
+        character = source[index]
+        following = source[index + 1] if index + 1 < len(source) else ""
+        if character == "\n":
+            line += 1
+            if in_block_comment:
+                findings.add(line)
+            index += 1
+            continue
+        if in_block_comment:
+            findings.add(line)
+            if character == "*" and following == "/":
+                in_block_comment = False
+                index += 2
+            else:
+                index += 1
+            continue
+        if in_string:
+            if escaped:
+                escaped = False
+            elif character == "\\":
+                escaped = True
+            elif character == '"':
+                in_string = False
+            index += 1
+            continue
+        if character == '"':
+            in_string = True
+            index += 1
+            continue
+        if character == "/" and following == "/":
+            findings.add(line)
+            index += 2
+            while index < len(source) and source[index] != "\n":
+                index += 1
+            continue
+        if character == "/" and following == "*":
+            findings.add(line)
+            in_block_comment = True
+            index += 2
+            continue
+        index += 1
+    if in_block_comment or in_string or escaped:
+        raise ValueError("cannot parse pbxproj comments")
+    return [(comment_line, "comment") for comment_line in sorted(findings)]
+
+
 def findings_for(source, language):
     if language == "python":
         return python_findings(source)
+    if language == "pbxproj":
+        return pbxproj_findings(source)
     return tree_findings(source, language)
 
 

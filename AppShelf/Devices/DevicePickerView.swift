@@ -14,25 +14,37 @@ struct DevicePickerView: View {
                         Text(device.name).tag(Optional(device.id))
                     }
                 }
-                Button("Refresh") {
+                Button(action: {
                     onRefresh?()
                     Task {
                         await viewModel.refresh()
                         onRefreshComplete?()
                     }
-                }
+                }, label: {
+                    Image(systemName: "arrow.clockwise")
+                })
+                .accessibilityLabel("Refresh paired devices")
+                .help("Refresh paired devices")
                 .disabled(viewModel.isRefreshing)
             }
 
             if let device = viewModel.selectedDevice {
-                Label(device.name, systemImage: device.lastObservation?.connectionState == .connected ? "iphone.gen3" : "iphone.gen3.slash")
-                if let observation = device.lastObservation {
-                    let state = observation.connectionState == .connected ? "Last observed connected" : "Last observed disconnected"
-                    Text("\(state) · observed \(observation.observedAt.formatted(date: .abbreviated, time: .shortened))")
-                        .foregroundStyle(.secondary)
-                    if let transport = observation.transport {
-                        Text("Transport reported by Xcode: \(transport)").foregroundStyle(.secondary)
+                HStack(spacing: 8) {
+                    Image(systemName: device.lastObservation?.connectionState == .connected ? "iphone.gen3" : "iphone.gen3.slash")
+                        .accessibilityLabel(connectionAccessibilityLabel(for: device.lastObservation?.connectionState))
+                        .foregroundStyle(device.lastObservation?.connectionState == .connected ? Color.primary : Color.secondary)
+                    Text(device.name)
+                    if let transportSymbol = transportSymbol(for: device.lastObservation?.transport) {
+                        Image(systemName: transportSymbol)
+                            .accessibilityLabel(transportLabel(for: device.lastObservation?.transport))
                     }
+                }
+                if let observation = device.lastObservation {
+                    let observedDate = observation.observedAt.formatted(.dateTime.month(.abbreviated).day().year())
+                    let observedTime = formattedObservationTime(observation.observedAt)
+                    Text("\(observedDate) - \(observedTime)")
+                        .accessibilityLabel("Last observed \(observedDate) - \(observedTime)")
+                        .foregroundStyle(.secondary)
                 }
             } else if !viewModel.devices.isEmpty {
                 Text("Choose a paired iPhone before continuing.").foregroundStyle(.secondary)
@@ -46,6 +58,38 @@ struct DevicePickerView: View {
                     .foregroundStyle(.orange)
                     .accessibilityLabel("Device refresh failed. Last observation is stale.")
             }
+        }
+    }
+
+    private func transportSymbol(for transport: String?) -> String? {
+        switch transport?.lowercased() {
+        case "usb", "wired": "cable.connector"
+        case "network", "localnetwork": "wifi"
+        default: nil
+        }
+    }
+
+    private func transportLabel(for transport: String?) -> String {
+        switch transport?.lowercased() {
+        case "usb": "USB connection"
+        case "wired": "Wired connection"
+        case "network", "localnetwork": "Network connection"
+        default: ""
+        }
+    }
+
+    private func formattedObservationTime(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "HH:mm"
+        return formatter.string(from: date)
+    }
+
+    private func connectionAccessibilityLabel(for state: DeviceConnectionState?) -> String {
+        switch state {
+        case .connected: "Last observed connected"
+        case .disconnected: "Last observed disconnected"
+        case .unavailable, nil: "Connection status unavailable"
         }
     }
 }
