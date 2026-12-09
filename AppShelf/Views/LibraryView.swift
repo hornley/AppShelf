@@ -277,7 +277,10 @@ struct LibraryView: View {
                                   qaSampleInventory: showsQAInstalledApps,
                                   onSelectApp: selectInstalledApp,
                                   onRefresh: { Task { await refreshInstalledApps(showAlert: true) } })
-                List {
+                List(selection: Binding(
+                    get: { selection.selectedProjectID },
+                    set: { if let projectID = $0 { selection.selectProject(projectID) } }
+                )) {
                     Section("Projects") {
                         ForEach(projectModel.projects) { project in
                             TimelineView(.periodic(from: .now, by: 10)) { timeline in
@@ -304,6 +307,7 @@ struct LibraryView: View {
                                 .contentShape(Rectangle())
                                 .listRowInsets(EdgeInsets(top: 2, leading: 0, bottom: 2, trailing: 0))
                                 .accessibilityAddTraits(selection.selectedProjectID == project.id ? .isSelected : [])
+                                .tag(project.id)
                                 .contextMenu { Button("Remove Project", role: .destructive) { selection.selectProject(project.id); removeSelected() } }
                             }
                         }

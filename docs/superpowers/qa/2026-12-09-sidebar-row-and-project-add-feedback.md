@@ -14,16 +14,17 @@
 
 ## Candidate and evidence
 
-Run from the repository root. Record the candidate commit and fingerprint of the executable in the exact built app bundle. This build's bundle identifier is shared with the installed AppShelf, so launching its executable directly can forward activation to the installed app. The procedure therefore launches a byte-identical executable from a copied bundle with a unique bundle identifier and display name. The current local candidate is ad-hoc link-signed and has no sealed resources or `Info.plist` binding; make the identity edits only in the clone. If the final candidate differs and cannot be cloned and launched with these checks, stop and report the isolation failure. Do not launch the original built bundle, use AppShelf by its common name or original bundle identifier, or use an older app already open in the Dock.
+Run from the repository root. Record the candidate commit and fingerprint of the executable in the exact built app bundle. Pass `SWIFT_ACTIVE_COMPILATION_CONDITIONS=DEBUG` to include the QA-only fixture code; this project does not define `DEBUG` in its Debug configuration by default. This build's bundle identifier is shared with the installed AppShelf, so launching its executable directly can forward activation to the installed app. The procedure therefore launches a byte-identical executable from a copied bundle with a unique bundle identifier and display name. Keep that temporary clone under `~/Applications` so CUA enumerates it; bind only the matching unique bundle ID returned by `cua.listApps()`. The current local candidate is ad-hoc link-signed and has no sealed resources or `Info.plist` binding; make the identity edits only in the clone. If the final candidate differs and cannot be cloned and launched with these checks, stop and report the isolation failure. Do not launch the original built bundle, use AppShelf by its common name or original bundle identifier, or use an older app already open in the Dock.
 
 Run all interdependent shell blocks in one persistent zsh session from setup through cleanup. Later blocks call functions and reuse variables defined earlier; do not start a fresh shell between blocks. Launch Services may own the app process, so the zsh session does not need to own it.
 
 ```sh
 set -euo pipefail
 git rev-parse HEAD
-xcodebuild -project AppShelf.xcodeproj -scheme AppShelf \
+xcodebuild -project AppShelf.xcodeproj -scheme AppShelf -configuration Debug \
   -destination 'platform=macOS' \
-  -derivedDataPath /tmp/AppShelf-MacApp/DerivedData build
+  -derivedDataPath /tmp/AppShelf-MacApp/DerivedData \
+  SWIFT_ACTIVE_COMPILATION_CONDITIONS=DEBUG build
 APP_BUNDLE=/tmp/AppShelf-MacApp/DerivedData/Build/Products/Debug/AppShelf.app
 APP_EXECUTABLE="$APP_BUNDLE/Contents/MacOS/AppShelf"
 test -d "$APP_BUNDLE"
@@ -42,14 +43,14 @@ QA_ROOT="$(mktemp -d /tmp/appshelf-issue8-qa.XXXXXX)"
 QA_HOME="$QA_ROOT/home"
 FIXTURES="$QA_ROOT/fixtures"
 EVIDENCE="$QA_ROOT/evidence"
-CLONE_ROOT="$QA_ROOT/candidate"
-APP_CLONE="$CLONE_ROOT/AppShelf-QA.app"
-CLONE_EXECUTABLE="$APP_CLONE/Contents/MacOS/AppShelf"
-CLONE_EXECUTABLE="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$CLONE_EXECUTABLE")"
 QA_SUFFIX="$(basename "$QA_ROOT" | tr -cd '[:alnum:]')"
 QA_BUNDLE_ID="com.appshelf.qa.issue8.$QA_SUFFIX"
 QA_DISPLAY_NAME="AppShelf QA $QA_SUFFIX"
-mkdir -p "$QA_HOME" "$FIXTURES" "$EVIDENCE" "$CLONE_ROOT"
+APP_CLONE="$HOME/Applications/AppShelf-QA-$QA_SUFFIX.app"
+CLONE_EXECUTABLE="$APP_CLONE/Contents/MacOS/AppShelf"
+CLONE_EXECUTABLE="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$CLONE_EXECUTABLE")"
+mkdir -p "$QA_HOME" "$FIXTURES" "$EVIDENCE" "$HOME/Applications"
+test ! -e "$APP_CLONE"
 cp -R milestone-zero/HardwareSample.xcodeproj "$FIXTURES/QA Sample.xcodeproj"
 cp -R milestone-zero/HardwareSample.xcodeproj "$FIXTURES/QA Alternate.xcodeproj"
 sed -i '' 's|container:HardwareSample.xcodeproj|container:QA Sample.xcodeproj|g' \
@@ -94,7 +95,7 @@ Save terminal output, including the candidate SHA, executable SHA-256, command o
 ## Build, launch, and isolation/readiness checks
 
 1. Confirm the build command exited successfully and the bundle/executable checks above succeeded. Record the full `git rev-parse HEAD`, original bundle path, original bundle ID, original executable path, `file` result, and SHA-256. Record the clone bundle/executable paths, unique bundle ID/display name, matching clone executable SHA-256, and the clone's `LSEnvironment:CFFIXED_USER_HOME` value. The original built bundle and executable must remain unchanged. If `ditto`, either plist update, either environment verification, fingerprint equality, or identity verification fails, stop before launch and report the isolation failure. The `LSEnvironment` edit applies only to the temporary clone and is removed with it during cleanup.
-2. Launch only the uniquely identified copied app bundle through Launch Services. Its unique bundle ID prevents activation from forwarding to the installed AppShelf, and its `Info.plist` supplies the fresh home through `LSEnvironment:CFFIXED_USER_HOME`. Do not use a PID reported by `open`. Resolve the process by enumerating AppShelf-named processes and matching each process's `lsof -d txt` executable path exactly to the canonical `$CLONE_EXECUTABLE`. Require exactly one match; if no match or more than one match exists, stop without relaunch. `lsof` excludes the installed app because its executable path differs.
+2. Launch only the uniquely identified copied app bundle through Launch Services. Its unique bundle ID prevents activation from forwarding to the installed AppShelf, and its `Info.plist` supplies the fresh home through `LSEnvironment:CFFIXED_USER_HOME`. Do not use a PID reported by `open`. Resolve the process by enumerating AppShelf-named processes and matching each process's `lsof -d txt` executable path exactly to the canonical `$CLONE_EXECUTABLE`. Require exactly one match; if no match or more than one match exists, stop without relaunch. `lsof` excludes the installed app because its executable path differs. Confirm `cua.listApps()` contains exactly one entry with `$QA_BUNDLE_ID` and `$QA_DISPLAY_NAME`; bind `cua.getApp()` using that inventoried ID. Do not bind by the `/tmp` source bundle path, common name AppShelf, or `$ORIGINAL_BUNDLE_ID`.
 
    ```sh
    set -euo pipefail
@@ -215,7 +216,7 @@ Expected outcomes follow the approved issue spec. A behavior that cannot be obse
 
 1. Remove only the temporary `QA Sample` and `QA Alternate` library entries created during this run, using the app UI while it is available. This changes the isolated `$QA_HOME` only. Do not remove any user's normal library entry or source project.
 2. Quit only the AppShelf process started by this procedure. Use the app's Quit command if possible; otherwise send `TERM` only to the recorded `$APP_PID`, then confirm it exited with `ps`. Do not terminate other AppShelf instances.
-3. Remove only the copied candidate bundle, both valid project fixture copies, the malformed fixture, and temporary home created under `$QA_ROOT`, after confirming the clone process has exited. Preserve `$EVIDENCE` and its screenshots/transcript/log; remove only `$APP_CLONE` (or `$CLONE_ROOT`), `$FIXTURES`, and `$QA_HOME`. Never delete `$QA_ROOT` or `$EVIDENCE`.
+3. Remove only the copied candidate bundle at the exact `$APP_CLONE` path in `~/Applications`, both valid project fixture copies, the malformed fixture, and temporary home created under `$QA_ROOT`, after confirming the clone process has exited. Preserve `$EVIDENCE` and its screenshots/transcript/log; remove only `$APP_CLONE`, `$FIXTURES`, and `$QA_HOME`. Never delete another app from `~/Applications`, `$QA_ROOT`, or `$EVIDENCE`.
 4. The evidence record must state candidate HEAD; original bundle path, ID, and executable fingerprint; clone bundle path, unique ID/display name, matching executable fingerprint, and `LSEnvironment:CFFIXED_USER_HOME` value; exact build command/result; Launch Services bundle path, uniquely discovered PID, and process/readiness checks before and after CUA binding and immediately before first input; isolated-home path and empty/absent library state path check before input; how the clean state was proven (valid persisted snapshot with empty projects and null/absent `selectedDevice`, or absent pre-launch state plus read-only clone UI observation showing empty Projects and no selected device); each numbered result; whether progress was captured; project count before/after duplicate; failure details result; cleanup performed; and the explicit blocked/unknown phone-row result.
 
-Do not report issue #8 fully validated while the **On this iPhone** row remains unverified. The approved implementation plan and project rules prohibit phone operations; that acceptance path remains blocked unless a safe phone-free fixture route is established.
+The **On this iPhone** row selection criterion is exercised only through the Debug in-memory sample rows while no device is selected. Do not select a device, refresh inventory, open an app, or perform any phone operation.
