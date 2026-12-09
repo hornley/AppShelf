@@ -34,11 +34,41 @@ struct ProjectLibraryFailure: Identifiable {
     let projectPath: String?
 }
 
+enum ProjectAddStatus: Equatable {
+    case adding
+    case added(String)
+    case alreadyPresent(String)
+    case failed(String)
+}
+
+struct ProjectAddFailureDiagnostic: Equatable {
+    private(set) var failureID: UUID?
+    private(set) var path: String?
+
+    mutating func beginAdd() {
+        failureID = nil
+        path = nil
+    }
+
+    mutating func associate(failureID: UUID) {
+        self.failureID = failureID
+        path = nil
+    }
+
+    mutating func save(_ path: String?, for failureID: UUID) {
+        guard self.failureID == failureID else { return }
+        self.path = path
+    }
+}
+
 @MainActor
 final class ProjectLibraryViewModel: ObservableObject {
     @Published private(set) var projects: [TrustedProject] = []
     @Published var message: String?
     @Published private(set) var failure: ProjectLibraryFailure?
+    @Published private(set) var addFailure: ProjectLibraryFailure?
+    @Published private(set) var addStatus: ProjectAddStatus?
+    @Published private(set) var addFailureID: UUID?
     @Published private(set) var inspections: [UUID: ProjectInspection] = [:]
     @Published private(set) var updateChecks: [UUID: ProjectUpdateCheckState] = [:]
 
@@ -53,11 +83,14 @@ final class ProjectLibraryViewModel: ObservableObject {
     private var inspectionCacheWrites: [UUID: UUID] = [:]
     private var mutationResponseGeneration: UInt64 = 0
     private var appliedMutationResponseGeneration: UInt64 = 0
+    private var addRequestID: UUID?
 
     init(store: any LibraryStore = ProjectLibraryStore(), inspector: any ProjectInspector) {
         self.store = store
         self.inspector = inspector
     }
+
+    var isAddingProject: Bool { addRequestID != nil }
 
     func load() async {
         do { snapshot = try await store.load(); projects = snapshot.projects; hasLoaded = true }
@@ -69,15 +102,40 @@ final class ProjectLibraryViewModel: ObservableObject {
     }
 
     func addProject(at url: URL) async {
-        guard requireLoaded() else { return }
+        guard addRequestID == nil else { return }
+        let requestID = UUID()
+        addRequestID = requestID
+        addStatus = .adding
+        addFailureID = nil
+        addFailure = nil
+        guard hasLoaded else {
+            addStatus = .failed("Could not add project")
+            addRequestID = nil
+            _ = requireLoaded()
+            return
+        }
         do {
             let bookmark = try ProjectBookmarkAccess.bookmark(for: url)
             let kind: ProjectKind = url.pathExtension.lowercased() == "xcworkspace" ? .xcodeWorkspace : .xcodeProject
             let latest = try await store.load()
-            guard !latest.projects.contains(where: { $0.bookmark.displayPath == url.path }) else { return }
+            guard addRequestID == requestID else { return }
+            if let existing = latest.projects.first(where: { $0.bookmark.displayPath == url.path }) {
+                addStatus = .alreadyPresent(existing.name)
+                addRequestID = nil
+                return
+            }
+#if DEBUG
+            if ProcessInfo.processInfo.environment["APPSHELF_QA_PROJECT_ADD_DELAY"] == "1" {
+                try await Task.sleep(for: .seconds(2))
+                guard !Task.isCancelled, addRequestID == requestID else { return }
+            }
+#endif
             let access = url.startAccessingSecurityScopedResource()
             defer { if access { url.stopAccessingSecurityScopedResource() } }
             let inspection = try await inspector.inspect(projectURL: url, kind: kind)
+            guard FileManager.default.fileExists(atPath: url.path) else {
+                throw CocoaError(.fileNoSuchFile, userInfo: [NSFilePathErrorKey: url.path])
+            }
             let firstScheme = inspection.schemes.count == 1 ? inspection.schemes[0] : nil
             let configuration = firstScheme?.configurations.first ?? "Debug"
             let team: String?
@@ -88,14 +146,44 @@ final class ProjectLibraryViewModel: ObservableObject {
                                          buildSettings: ProjectBuildSettings(scheme: firstScheme?.scheme ?? "",
                                                                              configuration: configuration,
                                                                              developmentTeam: team))
-            inspections[project.id] = inspection
+            guard addRequestID == requestID else { return }
+            guard FileManager.default.fileExists(atPath: url.path) else {
+                throw CocoaError(.fileNoSuchFile, userInfo: [NSFilePathErrorKey: url.path])
+            }
             try await mutateLatest { snapshot in
                 if !snapshot.projects.contains(where: { $0.bookmark.displayPath == url.path }) {
                     snapshot.projects.append(project)
                 }
             }
-            if inspection.schemes.count > 1 { message = "Choose a scheme in project settings." }
-        } catch { recordFailure("AppShelf could not add this project.", error: error, projectPath: url.path) }
+            guard addRequestID == requestID else { return }
+            if let added = snapshot.projects.first(where: { $0.bookmark.displayPath == url.path }) {
+                if added.id == project.id {
+                    inspections[added.id] = inspection
+                    addStatus = .added(added.name)
+                } else {
+                    addStatus = .alreadyPresent(added.name)
+                }
+            } else {
+                let error = NSError(domain: "AppShelf.ProjectLibrary", code: 2,
+                                    userInfo: [NSLocalizedDescriptionKey: "The project was not present after saving."])
+                addStatus = .failed("Could not add project")
+                recordFailure("AppShelf could not add this project.", error: error, projectPath: url.path, showsMessage: false)
+                addFailureID = failure?.id
+                addFailure = failure
+            }
+            addRequestID = nil
+        } catch is CancellationError {
+            guard addRequestID == requestID else { return }
+            addRequestID = nil
+            addStatus = nil
+        } catch {
+            guard addRequestID == requestID else { return }
+            addStatus = .failed("Could not add project")
+            addRequestID = nil
+            recordFailure("AppShelf could not add this project.", error: error, projectPath: url.path, showsMessage: false)
+            addFailureID = failure?.id
+            addFailure = failure
+        }
     }
 
     func remove(_ project: TrustedProject) async {
@@ -411,14 +499,14 @@ final class ProjectLibraryViewModel: ObservableObject {
         return true
     }
 
-    private func recordFailure(_ message: String, error: Error, projectPath: String? = nil) {
+    private func recordFailure(_ message: String, error: Error, projectPath: String? = nil, showsMessage: Bool = true) {
         let inspectionError = error as? XcodeProjectInspectionError
         let path = projectPath ?? (error as? CocoaError)?.filePath
         failure = ProjectLibraryFailure(message: message,
                                         diagnostic: (error as? OperationError)?.diagnostic ?? error.localizedDescription,
                                         output: inspectionError?.commandOutput ?? (error as? OperationError)?.failureCommandOutput,
                                         projectPath: path)
-        self.message = message
+        if showsMessage { self.message = message }
     }
 
     private func sameBookmark(_ lhs: ProjectBookmark, _ rhs: ProjectBookmark) -> Bool {
