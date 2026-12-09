@@ -798,6 +798,197 @@ final class ProjectLibraryStoreTests: XCTestCase {
         XCTAssertEqual(try ProjectBookmarkAccess.resolve(bookmark).url.standardizedFileURL, project.standardizedFileURL)
         XCTAssertTrue(FileManager.default.fileExists(atPath: project.path))
     }
+
+    func testAddProjectReportsSuccessAndPersistsProjectName() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let projectURL = directory.appendingPathComponent("Sample Project.xcodeproj", isDirectory: true)
+        try FileManager.default.createDirectory(at: projectURL, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let model = await MainActor.run {
+            ProjectLibraryViewModel(store: ProjectLibraryStore(fileURL: directory.appendingPathComponent("library.json")),
+                                    inspector: StaticProjectInspector())
+        }
+        await model.load()
+
+        await model.addProject(at: projectURL)
+
+        let outcome = await MainActor.run { model.addStatus }
+        XCTAssertEqual(outcome, .added("Sample Project"))
+        let saved = try await ProjectLibraryStore(fileURL: directory.appendingPathComponent("library.json")).load()
+        XCTAssertEqual(saved.projects.map(\.name), ["Sample Project"])
+    }
+
+    func testAddProjectReportsAlreadyPresentWithoutDuplicating() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let projectURL = directory.appendingPathComponent("Existing.xcodeproj", isDirectory: true)
+        try FileManager.default.createDirectory(at: projectURL, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let existing = TrustedProject(name: "Existing", kind: .xcodeProject,
+                                      bookmark: try ProjectBookmarkAccess.bookmark(for: projectURL),
+                                      buildSettings: ProjectBuildSettings(scheme: "App", configuration: "Debug"))
+        let store = ProjectLibraryStore(fileURL: directory.appendingPathComponent("library.json"))
+        try await store.save(LibrarySnapshot(projects: [existing]))
+        let model = await MainActor.run { ProjectLibraryViewModel(store: store, inspector: StaticProjectInspector()) }
+        await model.load()
+
+        await model.addProject(at: projectURL)
+
+        let outcome = await MainActor.run { model.addStatus }
+        XCTAssertEqual(outcome, .alreadyPresent("Existing"))
+        let saved = try await store.load()
+        XCTAssertEqual(saved.projects.count, 1)
+    }
+
+    func testAddProjectReportsFailureWithoutOpeningMessageAlert() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let projectURL = directory.appendingPathComponent("Broken.xcodeproj", isDirectory: true)
+        try FileManager.default.createDirectory(at: projectURL, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let model = await MainActor.run {
+            ProjectLibraryViewModel(store: ProjectLibraryStore(fileURL: directory.appendingPathComponent("library.json")),
+                                    inspector: FailedAddProjectInspector())
+        }
+        await model.load()
+
+        await model.addProject(at: projectURL)
+
+        let result = await MainActor.run { (model.addStatus, model.message, model.failure?.projectPath) }
+        XCTAssertEqual(result.0, .failed("Could not add project"))
+        XCTAssertNil(result.1)
+        XCTAssertEqual(result.2, projectURL.path)
+        let addFailure = await MainActor.run { model.addFailure }
+        let addFailureID = await MainActor.run { model.addFailureID }
+        await model.reportLibraryLoadFailure(NSError(domain: "LaterFailure", code: 2))
+        let retainedAssociation = await MainActor.run { (model.addFailureID, model.failure?.id, model.addFailure) }
+        XCTAssertEqual(retainedAssociation.0, addFailureID)
+        XCTAssertNotEqual(retainedAssociation.1, addFailureID)
+        XCTAssertEqual(retainedAssociation.2?.id, addFailure?.id)
+        XCTAssertEqual(retainedAssociation.2?.message, "AppShelf could not add this project.")
+        XCTAssertEqual(retainedAssociation.2?.diagnostic, "Fixture inspection failed")
+        XCTAssertEqual(retainedAssociation.2?.projectPath, projectURL.path)
+        var diagnostic = ProjectAddFailureDiagnostic()
+        diagnostic.associate(failureID: try XCTUnwrap(addFailureID))
+        diagnostic.save("/tmp/add-diagnostic.log", for: try XCTUnwrap(addFailureID))
+        XCTAssertEqual(diagnostic.path, "/tmp/add-diagnostic.log")
+    }
+
+    func testAddProjectRemainsAddingThroughPersistenceAndRejectsOverlap() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let firstURL = directory.appendingPathComponent("First.xcodeproj", isDirectory: true)
+        let secondURL = directory.appendingPathComponent("Second.xcodeproj", isDirectory: true)
+        try FileManager.default.createDirectory(at: firstURL, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: secondURL, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = DelayedAddPersistenceStore()
+        let model = await MainActor.run { ProjectLibraryViewModel(store: store, inspector: StaticProjectInspector()) }
+        await model.load()
+
+        let add = Task { await model.addProject(at: firstURL) }
+        await store.waitForUpdate()
+        await model.addProject(at: secondURL)
+        let inProgress = await MainActor.run { (model.addStatus, model.isAddingProject) }
+        XCTAssertEqual(inProgress.0, .adding)
+        XCTAssertTrue(inProgress.1)
+
+        await store.releaseUpdate()
+        await add.value
+        let result = await MainActor.run { (model.addStatus, model.isAddingProject) }
+        XCTAssertEqual(result.0, .added("First"))
+        XCTAssertFalse(result.1)
+    }
+
+    func testAddProjectPersistenceFailureLeavesTerminalFailure() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let projectURL = directory.appendingPathComponent("Sample.xcodeproj", isDirectory: true)
+        try FileManager.default.createDirectory(at: projectURL, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let blocker = directory.appendingPathComponent("not-a-directory")
+        try Data("keep".utf8).write(to: blocker)
+        let model = await MainActor.run {
+            ProjectLibraryViewModel(store: ProjectLibraryStore(fileURL: blocker.appendingPathComponent("library.json")),
+                                    inspector: StaticProjectInspector())
+        }
+        await model.load()
+
+        await model.addProject(at: projectURL)
+
+        let result = await MainActor.run { (model.addStatus, model.isAddingProject, model.addFailureID) }
+        XCTAssertEqual(result.0, .failed("Could not add project"))
+        XCTAssertFalse(result.1)
+        XCTAssertNotNil(result.2)
+    }
+
+    func testAddFailureDiagnosticIgnoresCompletionAfterAnotherAddBegins() {
+        let oldFailureID = UUID()
+        var diagnostic = ProjectAddFailureDiagnostic()
+        diagnostic.associate(failureID: oldFailureID)
+        diagnostic.beginAdd()
+
+        diagnostic.save("/tmp/stale-diagnostic.log", for: oldFailureID)
+
+        XCTAssertNil(diagnostic.failureID)
+        XCTAssertNil(diagnostic.path)
+    }
+
+    func testAddProjectThatDisappearsDuringInspectionLeavesAddingState() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let projectURL = directory.appendingPathComponent("Vanishing.xcodeproj", isDirectory: true)
+        try FileManager.default.createDirectory(at: projectURL, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let model = await MainActor.run {
+            ProjectLibraryViewModel(store: ProjectLibraryStore(fileURL: directory.appendingPathComponent("library.json")),
+                                    inspector: DisappearingProjectInspector())
+        }
+        await model.load()
+
+        await model.addProject(at: projectURL)
+
+        let result = await MainActor.run { (model.addStatus, model.isAddingProject, model.addFailureID, model.failure?.projectPath) }
+        XCTAssertEqual(result.0, .failed("Could not add project"))
+        XCTAssertFalse(result.1)
+        XCTAssertNotNil(result.2)
+        XCTAssertEqual(result.3, projectURL.path)
+    }
+}
+
+private actor DelayedAddPersistenceStore: LibraryStore {
+    private var snapshot = LibrarySnapshot()
+    private var updateContinuation: CheckedContinuation<Void, Never>?
+    private var updateWaiter: CheckedContinuation<Void, Never>?
+
+    func load() async throws -> LibrarySnapshot { snapshot }
+    func save(_ snapshot: LibrarySnapshot) async throws { self.snapshot = snapshot }
+
+    func update(_ mutation: @Sendable (inout LibrarySnapshot) throws -> Void) async throws -> LibrarySnapshot {
+        if let updateWaiter { updateWaiter.resume() }
+        await withCheckedContinuation { updateContinuation = $0 }
+        try mutation(&snapshot)
+        return snapshot
+    }
+
+    func waitForUpdate() async {
+        if updateContinuation != nil { return }
+        await withCheckedContinuation { updateWaiter = $0 }
+    }
+
+    func releaseUpdate() {
+        updateContinuation?.resume()
+        updateContinuation = nil
+    }
+}
+
+private struct FailedAddProjectInspector: ProjectInspector {
+    func inspect(projectURL: URL, kind: ProjectKind) async throws -> ProjectInspection {
+        throw NSError(domain: "ProjectInspectionFixture", code: 1,
+                      userInfo: [NSLocalizedDescriptionKey: "Fixture inspection failed"])
+    }
+}
+
+private struct DisappearingProjectInspector: ProjectInspector {
+    func inspect(projectURL: URL, kind: ProjectKind) async throws -> ProjectInspection {
+        try FileManager.default.removeItem(at: projectURL)
+        return ProjectInspection(schemes: [])
+    }
 }
 
 private struct StaticProjectInspector: ProjectInspector {

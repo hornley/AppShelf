@@ -26,6 +26,21 @@ final class InstalledAppsViewTests: XCTestCase {
         XCTAssertEqual(observation.status(for: app.bundleID, selectedDeviceID: otherDeviceID), .unknown)
     }
 
+    func testLibrarySelectionStateTracksProjectAndInstalledAppSelection() {
+        let project = TrustedProject(name: "Fixture", kind: .xcodeProject,
+                                     bookmark: ProjectBookmark(data: Data(), displayPath: "/Fixture.xcodeproj", isStale: false),
+                                     buildSettings: ProjectBuildSettings(scheme: "App", configuration: "Debug"))
+        var selection = LibrarySelectionState()
+
+        selection.selectProject(project.id)
+        XCTAssertEqual(selection.selectedProjectID, project.id)
+        XCTAssertNil(selection.selectedAppBundleID)
+
+        selection.selectApp(app.bundleID, projects: [project])
+        XCTAssertEqual(selection.selectedAppBundleID, app.bundleID)
+        XCTAssertNil(selection.selectedProjectID)
+    }
+
     func testFailedRecoveryRefreshLabelsRecentCachedInventoryAsLastObserved() {
         let observation = InstalledAppsObservation(deviceID: selectedDeviceID, apps: [app], observedAt: .now,
                                                    freshness: .current, refreshFailed: true)

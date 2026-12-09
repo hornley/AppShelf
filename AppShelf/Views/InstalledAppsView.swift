@@ -37,16 +37,33 @@ enum ProjectInventoryStatus: Equatable {
 }
 
 struct InstalledAppsView: View {
+#if DEBUG
+    static let qaSampleApps = [
+        InstalledApp(bundleID: "com.example.qa.weather", displayName: "QA Weather Sample"),
+        InstalledApp(bundleID: "com.example.qa.notes", displayName: "QA Notes Sample")
+    ]
+#endif
+
     let device: DeviceSelection?
     let observation: InstalledAppsObservation?
     let isRefreshing: Bool
     let selectedBundleID: String?
+    var qaSampleInventory = false
     let onSelectApp: (InstalledApp) -> Void
     let onRefresh: () -> Void
 
     static func visibleApps(_ apps: [InstalledApp]) -> [InstalledApp] {
         var seen = Set<String>()
         return apps.filter { seen.insert($0.bundleID).inserted }
+    }
+
+    private var refreshDisabled: Bool {
+        if device == nil || isRefreshing { return true }
+#if DEBUG
+        return qaSampleInventory
+#else
+        return false
+#endif
     }
 
     var body: some View {
@@ -58,11 +75,28 @@ struct InstalledAppsView: View {
                     Spacer()
                     Button("Refresh", systemImage: "arrow.clockwise", action: onRefresh)
                         .labelStyle(.iconOnly)
-                        .disabled(device == nil || isRefreshing)
+                        .disabled(refreshDisabled)
                         .keyboardShortcut("r", modifiers: [.command])
                         .accessibilityLabel("Refresh installed apps for the selected iPhone")
                 }
-                if device != nil {
+                if qaSampleInventory {
+#if DEBUG
+                    Text("QA sample inventory · no device selected")
+                        .font(.caption).foregroundStyle(.secondary)
+                        .accessibilityLabel("QA sample inventory. No device selected.")
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 2) {
+                            ForEach(Self.qaSampleApps, id: \.bundleID) { app in
+                                appRow(app)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .frame(maxHeight: 160)
+#else
+                    EmptyView()
+#endif
+                } else if device != nil {
                     if let source = observation {
                         let observation = source.refreshed(at: timeline.date)
                         let apps = Self.visibleApps(observation.apps)
@@ -77,22 +111,7 @@ struct InstalledAppsView: View {
                         }
                         ScrollView {
                         LazyVStack(alignment: .leading, spacing: 2) {
-                        ForEach(apps, id: \.bundleID) { app in
-                            Button {
-                                onSelectApp(app)
-                            } label: {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(app.displayName?.isEmpty == false ? app.displayName! : app.bundleID).lineLimit(1)
-                                    Text(app.bundleID).font(.caption2.monospaced()).foregroundStyle(.secondary).lineLimit(1)
-                                }
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                            }
-                            .buttonStyle(.plain)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 4)
-                            .background(selectedBundleID == app.bundleID ? Color.accentColor.opacity(0.15) : .clear,
-                                        in: RoundedRectangle(cornerRadius: 5))
-                        }
+                        ForEach(apps, id: \.bundleID) { app in appRow(app) }
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
                         }
@@ -113,6 +132,24 @@ struct InstalledAppsView: View {
         .frame(maxHeight: 300, alignment: .top)
         .accessibilityElement(children: .contain)
         }
+    }
+
+    private func appRow(_ app: InstalledApp) -> some View {
+        Button { onSelectApp(app) } label: {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(app.displayName?.isEmpty == false ? app.displayName! : app.bundleID).lineLimit(1)
+                Text(app.bundleID).font(.caption2.monospaced()).foregroundStyle(.secondary).lineLimit(1)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 5)
+            .padding(.vertical, 4)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selectedBundleID == app.bundleID ? .isSelected : [])
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(selectedBundleID == app.bundleID ? Color.accentColor.opacity(0.2) : .clear,
+                    in: RoundedRectangle(cornerRadius: 5))
     }
 }
 

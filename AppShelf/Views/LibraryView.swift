@@ -112,6 +112,7 @@ struct LibraryView: View {
     @State private var recoveryTaskID: UUID?
     @State private var presentedDeviceRefreshErrorAt: Date?
     @State private var projectFailureLogPath: String?
+    @State private var addProjectFailureDiagnostic = ProjectAddFailureDiagnostic()
 
     init(container: AppContainer) {
         self.container = container
@@ -119,11 +120,24 @@ struct LibraryView: View {
     }
 
     private var deviceModel: DevicePickerViewModel { container.devices }
+    private var showsQAInstalledApps: Bool {
+#if DEBUG
+        ProcessInfo.processInfo.environment["APPSHELF_QA_INSTALLED_APPS"] == "1"
+#else
+        false
+#endif
+    }
     private var selectedProject: TrustedProject? { projectModel.projects.first { $0.id == selection.selectedProjectID } }
     private var selectedInstalledApp: InstalledApp? {
         guard let bundleID = selection.selectedAppBundleID,
               selection.matchingProjectID(for: bundleID, projects: projectModel.projects) == nil else { return nil }
-        return inventory?.apps.first { $0.bundleID == bundleID }
+        let availableApps: [InstalledApp]
+#if DEBUG
+        availableApps = showsQAInstalledApps ? InstalledAppsView.qaSampleApps : inventory?.apps ?? []
+#else
+        availableApps = inventory?.apps ?? []
+#endif
+        return availableApps.first { $0.bundleID == bundleID }
     }
 
     private func selectInstalledApp(_ app: InstalledApp) {
@@ -222,9 +236,13 @@ struct LibraryView: View {
     }
 
     private func saveProjectFailureLog() {
-        guard let failure = projectModel.failure else { return }
+        let candidateFailure = addProjectFailureDiagnostic.failureID == nil
+            ? projectModel.addFailure ?? projectModel.failure : projectModel.failure
+        guard let failure = candidateFailure else { return }
         let failureID = failure.id
-        projectFailureLogPath = nil
+        let isAddFailure = projectModel.addFailureID == failureID
+        if isAddFailure { addProjectFailureDiagnostic.associate(failureID: failureID) }
+        else { projectFailureLogPath = nil }
         Task {
             let path = await container.saveDiagnosticLog(
                 stage: .validating, message: failure.message, detail: failure.diagnostic,
@@ -232,8 +250,13 @@ struct LibraryView: View {
                 context: LibraryFailureLogContext.projectUpdate(
                     projectPath: failure.projectPath,
                     commandSummary: failure.output == nil ? nil : .xcodebuild))
-            guard projectModel.failure?.id == failureID else { return }
-            projectFailureLogPath = path
+            if isAddFailure {
+                guard projectModel.addFailureID == failureID else { return }
+                addProjectFailureDiagnostic.save(path, for: failureID)
+            } else {
+                guard projectModel.failure?.id == failureID else { return }
+                projectFailureLogPath = path
+            }
         }
     }
 
@@ -251,6 +274,7 @@ struct LibraryView: View {
                 InstalledAppsView(device: deviceModel.selectedDevice, observation: inventory,
                                   isRefreshing: inventoryRefreshFlow.isRefreshing || recoveryPending,
                                   selectedBundleID: selection.selectedAppBundleID,
+                                  qaSampleInventory: showsQAInstalledApps,
                                   onSelectApp: selectInstalledApp,
                                   onRefresh: { Task { await refreshInstalledApps(showAlert: true) } })
                 List {
@@ -261,14 +285,25 @@ struct LibraryView: View {
                                     selection.selectProject(project.id)
                                 } label: {
                                     HStack {
+                                        RoundedRectangle(cornerRadius: 1)
+                                            .fill(selection.selectedProjectID == project.id ? Color.accentColor : .clear)
+                                            .frame(width: 3)
                                         Label(project.name, systemImage: "hammer.circle")
+                                            .fontWeight(selection.selectedProjectID == project.id ? .semibold : .regular)
                                         Spacer(minLength: 2)
                                         Circle().fill(projectInventoryColor(project, now: timeline.date)).frame(width: 7, height: 7)
                                             .accessibilityLabel(projectInventoryLabel(project, now: timeline.date))
                                     }
+                                    .padding(.horizontal, 5)
+                                    .frame(maxWidth: .infinity, minHeight: 28, alignment: .leading)
+                                    .contentShape(Rectangle())
+                                    .background(selection.selectedProjectID == project.id ? Color.accentColor.opacity(0.28) : .clear)
                                 }
                                 .buttonStyle(.plain)
-                                .listRowBackground(selection.selectedProjectID == project.id ? Color.accentColor.opacity(0.15) : nil)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .contentShape(Rectangle())
+                                .listRowInsets(EdgeInsets(top: 2, leading: 0, bottom: 2, trailing: 0))
+                                .accessibilityAddTraits(selection.selectedProjectID == project.id ? .isSelected : [])
                                 .contextMenu { Button("Remove Project", role: .destructive) { selection.selectProject(project.id); removeSelected() } }
                             }
                         }
@@ -276,7 +311,8 @@ struct LibraryView: View {
                 }
                 .listStyle(.sidebar)
                 Spacer(minLength: 4)
-                AddProjectView(model: projectModel)
+                AddProjectView(model: projectModel, failureLogPath: addProjectFailureDiagnostic.path,
+                               onShowFailureDetails: { revealLog(path: addProjectFailureDiagnostic.path) })
                     .disabled(runningProjectID != nil || recoveryPending)
                     .padding(12)
             }
@@ -353,6 +389,9 @@ struct LibraryView: View {
             Text("\(container.projects.message ?? "AppShelf could not complete this project or library change.")\n\nNext step: Review the project location and settings, then try again.")
         }
         .onChange(of: projectModel.failure?.id) { _, _ in saveProjectFailureLog() }
+        .onChange(of: projectModel.addStatus) { _, status in
+            if status == .adding { addProjectFailureDiagnostic.beginAdd() }
+        }
         .task(id: deviceModel.selectedDeviceID) { await refreshInstalledApps() }
         .task {
             await projectModel.checkAllProjectsForUpdates()

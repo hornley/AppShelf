@@ -2,7 +2,7 @@
 
 **Issue:** [#8 — Improve sidebar row interaction and project addition feedback](https://github.com/hornley/AppShelf/issues/8)
 
-**Status:** Design approved by the user on 2026-12-09. Written-spec review is pending before planning.
+**Status:** Spec and implementation plan approved by the user on 2026-12-09; implementation is in progress.
 
 ## Intent
 

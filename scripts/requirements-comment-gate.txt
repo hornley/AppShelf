@@ -1,0 +1,4 @@
+tree-sitter==0.25.2
+tree-sitter-bash==0.25.1
+tree-sitter-swift==0.7.4
+tree-sitter-yaml==0.7.1
