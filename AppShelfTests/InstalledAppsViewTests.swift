@@ -325,9 +325,33 @@ final class InstalledAppsViewTests: XCTestCase {
         XCTAssertEqual(RetryResultFinalization.replacingPending(failed, with: cancelled)?.stage, .failed)
     }
 
+    func testRetryFinalizationReloadsMatchingTerminalResultAfterWriteFailure() async {
+        let operationID = UUID()
+        let pending = OperationResult(operationID: operationID, stage: .validating, message: "Retrying installation…", completedAt: .now, failureLogPath: nil)
+        let cancelled = OperationResult(operationID: operationID, stage: .cancelled, message: "Cancelled", completedAt: .now, failureLogPath: nil)
+        let newer = OperationResult(operationID: UUID(), stage: .completed, message: "Done", completedAt: .now, failureLogPath: nil)
+
+        let matching = await RetryResultFinalization.finalize(cancelled, store: FailingUpdateStore(result: cancelled))
+        let stillPending = await RetryResultFinalization.finalize(cancelled, store: FailingUpdateStore(result: pending))
+        let newerResult = await RetryResultFinalization.finalize(cancelled, store: FailingUpdateStore(result: newer))
+        XCTAssertEqual(matching?.stage, .cancelled)
+        XCTAssertNil(stillPending)
+        XCTAssertNil(newerResult)
+    }
+
     private func makeProject(name: String) -> TrustedProject {
         TrustedProject(name: name, kind: .xcodeProject,
                        bookmark: ProjectBookmark(data: Data(), displayPath: "/\(name).xcodeproj", isStale: false),
                        buildSettings: ProjectBuildSettings(scheme: "App", configuration: "Debug"))
+    }
+}
+
+private struct FailingUpdateStore: LibraryStore {
+    let result: OperationResult
+
+    func load() async throws -> LibrarySnapshot { LibrarySnapshot(lastOperation: result) }
+    func save(_ snapshot: LibrarySnapshot) async throws { throw CocoaError(.fileWriteNoPermission) }
+    func update(_ mutation: @Sendable (inout LibrarySnapshot) throws -> Void) async throws -> LibrarySnapshot {
+        throw CocoaError(.fileWriteNoPermission)
     }
 }

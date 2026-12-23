@@ -65,6 +65,20 @@ enum RetryResultFinalization {
               current?.message == "Retrying installation…" else { return current }
         return result
     }
+
+    static func finalize(_ result: OperationResult, store: any LibraryStore) async -> OperationResult? {
+        let snapshot: LibrarySnapshot?
+        do {
+            snapshot = try await store.update { snapshot in
+                snapshot.lastOperation = replacingPending(snapshot.lastOperation, with: result)
+            }
+        } catch {
+            snapshot = try? await store.load()
+        }
+        guard let persisted = snapshot?.lastOperation, persisted.operationID == result.operationID,
+              persisted.stage != .validating else { return nil }
+        return persisted
+    }
 }
 
 struct LibrarySelectionState: Equatable {
@@ -759,11 +773,9 @@ struct LibraryView: View {
                 await pendingTask?.value
                 let cancelledResult = OperationResult(operationID: operationID, stage: .cancelled,
                     message: reason, completedAt: .now, failureLogPath: nil, projectID: nil)
-                let snapshot = try? await container.store.update { snapshot in
-                    snapshot.lastOperation = RetryResultFinalization.replacingPending(snapshot.lastOperation, with: cancelledResult)
-                }
+                let result = await RetryResultFinalization.finalize(cancelledResult, store: container.store)
                 guard recoveryTaskID == cancellationID, activeOperationID == nil else { return }
-                if let result = snapshot?.lastOperation, result.operationID == operationID, result.stage != .validating {
+                if let result {
                     container.record(result)
                     currentStage = result.stage
                     stageMessage = result.message
