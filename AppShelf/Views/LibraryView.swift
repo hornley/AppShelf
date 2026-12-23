@@ -60,9 +60,24 @@ struct InstalledAppsRefreshFlow {
 }
 
 enum RetryResultFinalization {
+    static func isPending(_ result: OperationResult?, operationID: UUID) -> Bool {
+        result?.operationID == operationID && result?.stage == .validating && result?.message == "Retrying installation…"
+    }
+
+    static func interrupted(_ result: OperationResult) -> OperationResult {
+        OperationResult(operationID: result.operationID, stage: .failed,
+                        message: "The installation retry was interrupted. Refresh installed apps before trying again.",
+                        completedAt: .now, failureLogPath: nil, projectID: result.projectID)
+    }
+
+    static func terminal(_ current: OperationResult?, operationID: UUID) -> OperationResult? {
+        guard let current, current.operationID == operationID else { return nil }
+        if isPending(current, operationID: operationID) { return interrupted(current) }
+        return current.stage == .validating ? nil : current
+    }
+
     static func replacingPending(_ current: OperationResult?, with result: OperationResult) -> OperationResult? {
-        guard current?.operationID == result.operationID, current?.stage == .validating,
-              current?.message == "Retrying installation…" else { return current }
+        guard isPending(current, operationID: result.operationID) else { return current }
         return result
     }
 
@@ -75,9 +90,7 @@ enum RetryResultFinalization {
         } catch {
             snapshot = try? await store.load()
         }
-        guard let persisted = snapshot?.lastOperation, persisted.operationID == result.operationID,
-              persisted.stage != .validating else { return nil }
-        return persisted
+        return terminal(snapshot?.lastOperation, operationID: result.operationID) ?? (snapshot == nil ? interrupted(result) : nil)
     }
 }
 
@@ -116,6 +129,7 @@ struct LibraryView: View {
     @State private var currentStage: OperationStage = .idle
     @State private var stageMessage = ""
     @State private var activeOperationID: UUID?
+    @State private var activityOperationID: UUID?
     @State private var cancelledOpenOperations: Set<UUID> = []
     @State private var activeAction: Action?
     @State private var operationRequest: BuildRequest?
@@ -132,6 +146,7 @@ struct LibraryView: View {
     @State private var recoveryTask: Task<Void, Never>?
     @State private var recoveryPending = false
     @State private var recoveryTaskID: UUID?
+    @State private var retryMarkerSaved = false
     @State private var presentedDeviceRefreshErrorAt: Date?
     @State private var projectFailureLogPath: String?
     @State private var addProjectFailureDiagnostic = ProjectAddFailureDiagnostic()
@@ -244,7 +259,7 @@ struct LibraryView: View {
         operationKind = nil
         operationDevice = nil
         errorStateClear(); runningProjectID = UUID(); activeAction = .open
-        let operationID = UUID(); activeOperationID = operationID
+        let operationID = UUID(); activeOperationID = operationID; activityOperationID = operationID
         currentStage = .validating; stageMessage = "Checking that \(app.bundleID) is still installed…"
         Task {
             defer { cancelledOpenOperations.remove(operationID); if activeOperationID == operationID { runningProjectID = nil; activeOperationID = nil; activeAction = nil } }
@@ -497,7 +512,7 @@ struct LibraryView: View {
     }
 
     private var activityView: some View {
-        ActivityView(stage: currentStage, message: stageMessage, result: container.lastOperation,
+        ActivityView(stage: currentStage, message: stageMessage, result: container.lastOperation, activeOperationID: activityOperationID,
                      error: nil, onRevealLog: { revealLog() }, onDismissError: {},
                      onReviewInstalledApps: { openRecoveryReview() },
                      canReviewInstalledApps: recovery != nil && selectedRecoveryBundleID == nil && recovery?.recovery.deviceID == deviceModel.selectedDeviceID,
@@ -556,7 +571,7 @@ struct LibraryView: View {
         operationKind = nil
         operationDevice = nil
         errorStateClear(); runningProjectID = project.id; activeAction = action
-        let operationID = UUID(); activeOperationID = operationID
+        let operationID = UUID(); activeOperationID = operationID; activityOperationID = operationID
         Task {
             defer { cancelledOpenOperations.remove(operationID); if activeOperationID == operationID { runningProjectID = nil; activeOperationID = nil; activeAction = nil } }
             do {
@@ -584,6 +599,10 @@ struct LibraryView: View {
             } catch is CancellationError {
                 guard activeOperationID == operationID else { return }
                 currentStage = .cancelled; stageMessage = "Operation cancelled; no later stage was started."
+                let saved = try? await container.store.load().lastOperation
+                guard activeOperationID == operationID else { return }
+                if let saved, saved.operationID == operationID, saved.stage == .cancelled { container.record(saved) }
+                else { container.record(OperationResult(operationID: operationID, stage: .cancelled, message: stageMessage, completedAt: .now, failureLogPath: nil, projectID: project.id)) }
             } catch {
                 if action == .open {
                     guard activeOperationID == operationID else { return }
@@ -762,6 +781,7 @@ struct LibraryView: View {
         confirmationApp = nil
         showRecoveryReview = false
         if hadActiveWork {
+            activityOperationID = operationID
             currentStage = .cancelled
             stageMessage = reason
         }
@@ -773,7 +793,9 @@ struct LibraryView: View {
                 await pendingTask?.value
                 let cancelledResult = OperationResult(operationID: operationID, stage: .cancelled,
                     message: reason, completedAt: .now, failureLogPath: nil, projectID: nil)
-                let result = await RetryResultFinalization.finalize(cancelledResult, store: container.store)
+                let markerBegan = retryMarkerSaved
+                retryMarkerSaved = false
+                let result = markerBegan ? await RetryResultFinalization.finalize(cancelledResult, store: container.store) : cancelledResult
                 guard recoveryTaskID == cancellationID, activeOperationID == nil else { return }
                 if let result {
                     container.record(result)
@@ -802,6 +824,7 @@ struct LibraryView: View {
         let operationID = recovery.recovery.operationID
         let taskID = UUID()
         recoveryTaskID = taskID
+        retryMarkerSaved = false
         confirmationApp = nil
         recoveryPending = true
         recoveryTask?.cancel()
@@ -809,6 +832,7 @@ struct LibraryView: View {
             var retryStarted = false
             defer {
                 if recoveryTaskID == taskID {
+                    retryMarkerSaved = false
                     if retryStarted {
                         runningProjectID = nil
                         activeOperationID = nil
@@ -836,6 +860,7 @@ struct LibraryView: View {
                 recoveryPending = false
                 runningProjectID = request.project.id
                 activeOperationID = operationID
+                activityOperationID = operationID
                 activeAction = operationKind == .renewAndInstall ? .renew : .build
                 retryStarted = true
                 var markerSaved = false
@@ -845,6 +870,7 @@ struct LibraryView: View {
                     do { _ = try await container.store.update { $0.lastOperation = pendingResult } }
                     catch { throw OperationError.persistenceFailed("Could not save the retry state.") }
                     markerSaved = true
+                    retryMarkerSaved = true
                     guard !Task.isCancelled, recoveryTaskID == taskID, activeOperationID == operationID, deviceModel.selectedDeviceID == currentDeviceID else { return }
                     container.record(pendingResult)
                     let outcome = try await container.coordinator.retryInstallation(request, operationID: operationID,
@@ -861,17 +887,11 @@ struct LibraryView: View {
                     guard recoveryTaskID == taskID, activeOperationID == operationID, deviceModel.selectedDeviceID == currentDeviceID else { return }
                     let cancelledResult = OperationResult(operationID: operationID, stage: .cancelled,
                         message: "Operation cancelled; no later stage was started.", completedAt: .now, failureLogPath: nil, projectID: request.project.id)
-                    let saved = try? await container.store.update { snapshot in
-                        guard snapshot.lastOperation?.operationID == operationID, snapshot.lastOperation?.stage == .validating else { return }
-                        snapshot.lastOperation = cancelledResult
-                    }
-                    let persisted: LibrarySnapshot?
-                    if let saved { persisted = saved }
-                    else { persisted = try? await container.store.load() }
+                    let result = markerSaved ? await RetryResultFinalization.finalize(cancelledResult, store: container.store) : cancelledResult
                     guard recoveryTaskID == taskID, activeOperationID == operationID, deviceModel.selectedDeviceID == currentDeviceID else { return }
-                    if let result = persisted?.lastOperation, result.operationID == operationID { container.record(result) }
-                    currentStage = .cancelled
-                    stageMessage = cancelledResult.message
+                    container.record(result ?? cancelledResult)
+                    currentStage = (result ?? cancelledResult).stage
+                    stageMessage = (result ?? cancelledResult).message
                     operationRequest = nil; self.operationKind = nil; operationDevice = nil
                 } catch {
                     let snapshot = try? await container.store.load()
@@ -879,20 +899,15 @@ struct LibraryView: View {
                     let retryResult = markerSaved ? snapshot?.lastOperation.flatMap { $0.operationID == operationID && $0.stage != .validating ? $0 : nil } : nil
                     let failedResult = retryResult ?? OperationResult(operationID: operationID, stage: .failed,
                         message: (error as? OperationError)?.userMessage ?? "AppShelf could not complete the operation.", completedAt: .now, failureLogPath: nil, projectID: request.project.id)
-                    let persisted: LibrarySnapshot?
-                    if retryResult == nil {
-                        let saved = try? await container.store.update { snapshot in
-                            guard snapshot.lastOperation?.operationID == operationID else { return }
-                            snapshot.lastOperation = failedResult
-                        }
-                        if let saved { persisted = saved }
-                        else { persisted = try? await container.store.load() }
-                    } else { persisted = snapshot }
+                    let persistedResult: OperationResult?
+                    if let retryResult { persistedResult = retryResult }
+                    else if markerSaved { persistedResult = await RetryResultFinalization.finalize(failedResult, store: container.store) }
+                    else { persistedResult = failedResult }
                     guard !Task.isCancelled, recoveryTaskID == taskID, activeOperationID == operationID, deviceModel.selectedDeviceID == currentDeviceID else { return }
-                    if let result = persisted?.lastOperation, result.operationID == operationID { container.record(result) }
+                    container.record(persistedResult ?? failedResult)
                     currentStage = .failed
                     let opError = error as? OperationError
-                    stageMessage = failedResult.message
+                    stageMessage = (persistedResult ?? failedResult).message
                     operationRequest = nil; self.operationKind = nil; operationDevice = nil
                     alertState = AppShelfAlert(title: "Operation failed", message: stageMessage,
                         nextStep: opError?.nextStep ?? "Review the activity details and try again.",

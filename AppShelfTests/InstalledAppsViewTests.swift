@@ -335,8 +335,13 @@ final class InstalledAppsViewTests: XCTestCase {
         let stillPending = await RetryResultFinalization.finalize(cancelled, store: FailingUpdateStore(result: pending))
         let newerResult = await RetryResultFinalization.finalize(cancelled, store: FailingUpdateStore(result: newer))
         XCTAssertEqual(matching?.stage, .cancelled)
-        XCTAssertNil(stillPending)
+        XCTAssertEqual(stillPending?.stage, .failed)
+        XCTAssertTrue(stillPending?.message.contains("interrupted") == true)
         XCTAssertNil(newerResult)
+        let unreadable = await RetryResultFinalization.finalize(cancelled, store: UnreadableStore())
+        XCTAssertEqual(unreadable?.stage, .failed)
+        XCTAssertTrue(unreadable?.message.contains("interrupted") == true)
+        XCTAssertEqual(RetryResultFinalization.terminal(pending, operationID: operationID)?.stage, .failed)
     }
 
     private func makeProject(name: String) -> TrustedProject {
@@ -350,6 +355,14 @@ private struct FailingUpdateStore: LibraryStore {
     let result: OperationResult
 
     func load() async throws -> LibrarySnapshot { LibrarySnapshot(lastOperation: result) }
+    func save(_ snapshot: LibrarySnapshot) async throws { throw CocoaError(.fileWriteNoPermission) }
+    func update(_ mutation: @Sendable (inout LibrarySnapshot) throws -> Void) async throws -> LibrarySnapshot {
+        throw CocoaError(.fileWriteNoPermission)
+    }
+}
+
+private struct UnreadableStore: LibraryStore {
+    func load() async throws -> LibrarySnapshot { throw CocoaError(.fileReadNoPermission) }
     func save(_ snapshot: LibrarySnapshot) async throws { throw CocoaError(.fileWriteNoPermission) }
     func update(_ mutation: @Sendable (inout LibrarySnapshot) throws -> Void) async throws -> LibrarySnapshot {
         throw CocoaError(.fileWriteNoPermission)
