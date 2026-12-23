@@ -471,6 +471,10 @@ actor BuildCoordinator: BuildInstalling {
     func retryInstallation(_ request: BuildRequest, operationID: UUID, operationKind: OperationKind,
                            device: DeviceSelection,
                            progress: @escaping @Sendable (OperationStage, String) async -> Void) async throws -> OperationOutcome {
+        if isCancelled(operationID) {
+            recoveries.removeValue(forKey: operationID)
+            throw CancellationError()
+        }
         guard let attempt = recoveries[operationID], attempt.retryAvailable, !attempt.retryUsed,
               request.operationID == operationID, device.id == attempt.deviceID else {
             throw InstalledAppRecoveryError.retryUnavailable

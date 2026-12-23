@@ -31,7 +31,7 @@ struct DevicePickerView: View {
             if let device = viewModel.selectedDevice {
                 HStack(spacing: 8) {
                     Image(systemName: device.lastObservation?.connectionState == .connected ? "iphone.gen3" : "iphone.gen3.slash")
-                        .accessibilityLabel(connectionAccessibilityLabel(for: device.lastObservation?.connectionState))
+                        .accessibilityHidden(true)
                         .foregroundStyle(device.lastObservation?.connectionState == .connected ? Color.primary : Color.secondary)
                     Text(device.name)
                     if let transportSymbol = transportSymbol(for: device.lastObservation?.transport) {

@@ -989,6 +989,21 @@ final class BuildCoordinatorTests: XCTestCase {
         XCTAssertNil(recovery)
     }
 
+    func testCancellationBeforeRetryStopsWithoutInstalling() async throws {
+        let (coordinator, devices, request, _) = try setup(builder: FakeBuilder(fail: true, hold: false,
+            failureDetail: "Maximum number of apps for free development has been reached"))
+        await devices.configure(queries: [[DeviceApp(bundleID: "com.example.fixture")]])
+        do { _ = try await coordinator.run(request, operationKind: .buildAndInstall, device: testDevice) { _, _ in }; XCTFail() } catch { }
+        await coordinator.cancel(operationID: request.operationID)
+        do {
+            _ = try await coordinator.retryInstallation(request, operationID: request.operationID,
+                operationKind: .buildAndInstall, device: testDevice, progress: { _, _ in })
+            XCTFail("Expected cancellation")
+        } catch { XCTAssertTrue(error is CancellationError) }
+        let events = await devices.recordedEvents()
+        XCTAssertFalse(events.contains { $0.hasPrefix("install:") })
+    }
+
     func testFailedPostRemovalQueryAndSuccessfulCommandStillListingAppMarkInventoryStale() async throws {
         let app = DeviceApp(bundleID: "com.example.fixture")
         for (queries, failures) in [([[app], [app]], Set([3])), ([[app], [app], [app]], Set<Int>())] {
