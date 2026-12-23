@@ -192,6 +192,7 @@ final class InstalledAppsViewTests: XCTestCase {
         XCTAssertEqual(InstalledAppsView.visibleApps([app, duplicate, outside]), [app, outside])
     }
 
+    @MainActor
     func testDisconnectedDeviceLabelsInventoryAndConnectionObservationsSeparately() {
         let observedAt = Date(timeIntervalSince1970: 1_000)
         let observation = InstalledAppsObservation(deviceID: selectedDeviceID, apps: [app], observedAt: observedAt,
@@ -206,6 +207,7 @@ final class InstalledAppsViewTests: XCTestCase {
                        "Last observed · stale · connection last observed disconnected")
     }
 
+    @MainActor
     func testConnectedDeviceInventoryLabelAgesAtCurrentWindowBoundary() {
         let observedAt = Date(timeIntervalSince1970: 1_000)
         let observation = InstalledAppsObservation(deviceID: selectedDeviceID, apps: [app], observedAt: observedAt,
@@ -323,6 +325,54 @@ final class InstalledAppsViewTests: XCTestCase {
         XCTAssertEqual(RetryResultFinalization.replacingPending(pending, with: cancelled)?.stage, .cancelled)
         XCTAssertEqual(RetryResultFinalization.replacingPending(newer, with: cancelled)?.operationID, newer.operationID)
         XCTAssertEqual(RetryResultFinalization.replacingPending(failed, with: cancelled)?.stage, .failed)
+    }
+
+    func testPreMarkerCancellationPersistsAndKeepsProjectIdentity() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appendingPathComponent("library.json")
+        let store = ProjectLibraryStore(fileURL: file)
+        let operationID = UUID()
+        let projectID = UUID()
+        let original = OperationResult(operationID: operationID, stage: .failed, message: "Install failed",
+                                       completedAt: Date(timeIntervalSince1970: 1_000.75), failureLogPath: nil, projectID: projectID)
+        let cancelled = OperationResult(operationID: operationID, stage: .cancelled, message: "Cancelled",
+                                        completedAt: .now, failureLogPath: nil, projectID: projectID)
+        try await store.save(LibrarySnapshot(lastOperation: original))
+
+        let result = await RetryResultFinalization.finalize(cancelled, store: store, replacing: original)
+        let reloaded = try await ProjectLibraryStore(fileURL: file).load().lastOperation
+
+        XCTAssertEqual(result?.stage, .cancelled)
+        XCTAssertEqual(reloaded?.stage, .cancelled)
+        XCTAssertEqual(reloaded?.operationID, operationID)
+        XCTAssertEqual(reloaded?.projectID, projectID)
+    }
+
+    func testPreMarkerCancellationPreservesNewerTerminalResults() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appendingPathComponent("library.json")
+        let store = ProjectLibraryStore(fileURL: file)
+        let operationID = UUID()
+        let projectID = UUID()
+        let original = OperationResult(operationID: operationID, stage: .failed, message: "Original failure",
+                                       completedAt: Date(timeIntervalSince1970: 1_000), failureLogPath: nil, projectID: projectID)
+        let cancelled = OperationResult(operationID: operationID, stage: .cancelled, message: "Cancelled",
+                                        completedAt: .now, failureLogPath: nil, projectID: projectID)
+        let newer = [
+            OperationResult(operationID: UUID(), stage: .completed, message: "Other operation", completedAt: .now, failureLogPath: nil, projectID: UUID()),
+            OperationResult(operationID: operationID, stage: .failed, message: "New failure", completedAt: .now, failureLogPath: nil, projectID: projectID)
+        ]
+        for terminal in newer {
+            try await store.save(LibrarySnapshot(lastOperation: terminal))
+            _ = await RetryResultFinalization.finalize(cancelled, store: store, replacing: original)
+            let reloaded = try await ProjectLibraryStore(fileURL: file).load().lastOperation
+            XCTAssertEqual(reloaded?.operationID, terminal.operationID)
+            XCTAssertEqual(reloaded?.stage, terminal.stage)
+            XCTAssertEqual(reloaded?.message, terminal.message)
+            XCTAssertEqual(reloaded?.projectID, terminal.projectID)
+        }
     }
 
     func testRetryFinalizationReloadsMatchingTerminalResultAfterWriteFailure() async {

@@ -67,7 +67,7 @@ enum RetryResultFinalization {
     static func interrupted(_ result: OperationResult) -> OperationResult {
         OperationResult(operationID: result.operationID, stage: .failed,
                         message: "The installation retry was interrupted. Refresh installed apps before trying again.",
-                        completedAt: .now, failureLogPath: nil, projectID: result.projectID)
+                        completedAt: result.completedAt, failureLogPath: nil, projectID: result.projectID)
     }
 
     static func terminal(_ current: OperationResult?, operationID: UUID) -> OperationResult? {
@@ -81,11 +81,23 @@ enum RetryResultFinalization {
         return result
     }
 
-    static func finalize(_ result: OperationResult, store: any LibraryStore) async -> OperationResult? {
+    static func matchesOriginalFailure(_ current: OperationResult?, original: OperationResult?, operationID: UUID) -> Bool {
+        guard let current, let original, original.operationID == operationID, original.stage == .failed else { return false }
+        return current.operationID == original.operationID && current.stage == original.stage &&
+            current.completedAt.timeIntervalSince1970.rounded(.down) == original.completedAt.timeIntervalSince1970.rounded(.down) &&
+            current.message == original.message && current.failureLogPath == original.failureLogPath &&
+            current.projectID == original.projectID && current.inventoryRefreshFailure == original.inventoryRefreshFailure
+    }
+
+    static func finalize(_ result: OperationResult, store: any LibraryStore, replacing original: OperationResult? = nil) async -> OperationResult? {
         let snapshot: LibrarySnapshot?
         do {
             snapshot = try await store.update { snapshot in
-                snapshot.lastOperation = replacingPending(snapshot.lastOperation, with: result)
+                if snapshot.lastOperation == nil || matchesOriginalFailure(snapshot.lastOperation, original: original, operationID: result.operationID) {
+                    snapshot.lastOperation = result
+                } else {
+                    snapshot.lastOperation = replacingPending(snapshot.lastOperation, with: result)
+                }
             }
         } catch {
             snapshot = try? await store.load()
@@ -146,7 +158,6 @@ struct LibraryView: View {
     @State private var recoveryTask: Task<Void, Never>?
     @State private var recoveryPending = false
     @State private var recoveryTaskID: UUID?
-    @State private var retryMarkerSaved = false
     @State private var presentedDeviceRefreshErrorAt: Date?
     @State private var projectFailureLogPath: String?
     @State private var addProjectFailureDiagnostic = ProjectAddFailureDiagnostic()
@@ -765,8 +776,10 @@ struct LibraryView: View {
         let cancelledDeviceID = deviceModel.selectedDeviceID
         let cancelledDevice = operationDevice ?? deviceModel.selectedDevice
         let pendingTask = recoveryTask
+        let originalResult = container.lastOperation?.operationID == operationID ? container.lastOperation : nil
+        let projectID = operationRequest?.project.id ?? runningProjectID ?? (originalResult?.operationID == operationID ? originalResult?.projectID : nil)
         let inventoryRequestID = inventoryRefreshFlow.requestID
-        recoveryTaskID = nil
+        if hadActiveWork { recoveryTaskID = nil }
         pendingTask?.cancel()
         recoveryTask = nil
         recoveryPending = false
@@ -792,10 +805,8 @@ struct LibraryView: View {
                 await container.coordinator.cancel(operationID: operationID)
                 await pendingTask?.value
                 let cancelledResult = OperationResult(operationID: operationID, stage: .cancelled,
-                    message: reason, completedAt: .now, failureLogPath: nil, projectID: nil)
-                let markerBegan = retryMarkerSaved
-                retryMarkerSaved = false
-                let result = markerBegan ? await RetryResultFinalization.finalize(cancelledResult, store: container.store) : cancelledResult
+                    message: reason, completedAt: .now, failureLogPath: nil, projectID: projectID)
+                let result = await RetryResultFinalization.finalize(cancelledResult, store: container.store, replacing: originalResult)
                 guard recoveryTaskID == cancellationID, activeOperationID == nil else { return }
                 if let result {
                     container.record(result)
@@ -824,7 +835,6 @@ struct LibraryView: View {
         let operationID = recovery.recovery.operationID
         let taskID = UUID()
         recoveryTaskID = taskID
-        retryMarkerSaved = false
         confirmationApp = nil
         recoveryPending = true
         recoveryTask?.cancel()
@@ -832,7 +842,6 @@ struct LibraryView: View {
             var retryStarted = false
             defer {
                 if recoveryTaskID == taskID {
-                    retryMarkerSaved = false
                     if retryStarted {
                         runningProjectID = nil
                         activeOperationID = nil
@@ -864,13 +873,20 @@ struct LibraryView: View {
                 activeAction = operationKind == .renewAndInstall ? .renew : .build
                 retryStarted = true
                 var markerSaved = false
+                let originalResult = container.lastOperation
                 do {
                     let pendingResult = OperationResult(operationID: operationID, stage: .validating,
                         message: "Retrying installation…", completedAt: .now, failureLogPath: nil, projectID: request.project.id)
-                    do { _ = try await container.store.update { $0.lastOperation = pendingResult } }
+                    do {
+                        _ = try await container.store.update { snapshot in
+                            guard snapshot.lastOperation == nil || RetryResultFinalization.matchesOriginalFailure(snapshot.lastOperation, original: originalResult, operationID: operationID) else {
+                                throw OperationError.persistenceFailed("The operation state changed before retrying.")
+                            }
+                            snapshot.lastOperation = pendingResult
+                        }
+                    }
                     catch { throw OperationError.persistenceFailed("Could not save the retry state.") }
                     markerSaved = true
-                    retryMarkerSaved = true
                     guard !Task.isCancelled, recoveryTaskID == taskID, activeOperationID == operationID, deviceModel.selectedDeviceID == currentDeviceID else { return }
                     container.record(pendingResult)
                     let outcome = try await container.coordinator.retryInstallation(request, operationID: operationID,
@@ -887,11 +903,13 @@ struct LibraryView: View {
                     guard recoveryTaskID == taskID, activeOperationID == operationID, deviceModel.selectedDeviceID == currentDeviceID else { return }
                     let cancelledResult = OperationResult(operationID: operationID, stage: .cancelled,
                         message: "Operation cancelled; no later stage was started.", completedAt: .now, failureLogPath: nil, projectID: request.project.id)
-                    let result = markerSaved ? await RetryResultFinalization.finalize(cancelledResult, store: container.store) : cancelledResult
+                    let result = await RetryResultFinalization.finalize(cancelledResult, store: container.store, replacing: originalResult)
                     guard recoveryTaskID == taskID, activeOperationID == operationID, deviceModel.selectedDeviceID == currentDeviceID else { return }
-                    container.record(result ?? cancelledResult)
-                    currentStage = (result ?? cancelledResult).stage
-                    stageMessage = (result ?? cancelledResult).message
+                    if let result {
+                        container.record(result)
+                        currentStage = result.stage
+                        stageMessage = result.message
+                    }
                     operationRequest = nil; self.operationKind = nil; operationDevice = nil
                 } catch {
                     let snapshot = try? await container.store.load()
