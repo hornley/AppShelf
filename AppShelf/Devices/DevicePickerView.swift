@@ -39,10 +39,12 @@ struct DevicePickerView: View {
                             .accessibilityLabel(transportLabel(for: device.lastObservation?.transport))
                     }
                 }
+                Text(connectionAccessibilityLabel(for: device.lastObservation?.connectionState))
+                    .foregroundStyle(.secondary)
                 if let observation = device.lastObservation {
                     let observedDate = observation.observedAt.formatted(.dateTime.month(.abbreviated).day().year())
                     let observedTime = formattedObservationTime(observation.observedAt)
-                    Text("\(observedDate) - \(observedTime)")
+                    Text("Last observed \(observedDate) - \(observedTime)")
                         .accessibilityLabel("Last observed \(observedDate) - \(observedTime)")
                         .foregroundStyle(.secondary)
                 }

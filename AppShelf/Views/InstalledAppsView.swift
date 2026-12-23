@@ -96,12 +96,12 @@ struct InstalledAppsView: View {
 #else
                     EmptyView()
 #endif
-                } else if device != nil {
+                } else if let device {
                     if let source = observation {
                         let observation = source.refreshed(at: timeline.date)
                         let apps = Self.visibleApps(observation.apps)
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("\(Set(observation.apps.map(\.bundleID)).count) of 3 slots · \(observation.label)")
+                            Text("\(apps.count) installed app\(apps.count == 1 ? "" : "s") · \(Self.inventoryLabel(observation, device: device, now: timeline.date))")
                                 .font(.caption).foregroundStyle(observation.isCurrent ? Color.secondary : Color.orange)
                             Text("Observed \(observation.observedAt.formatted(date: .abbreviated, time: .shortened))")
                                 .font(.caption2).foregroundStyle(.secondary)
@@ -150,6 +150,16 @@ struct InstalledAppsView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(selectedBundleID == app.bundleID ? Color.accentColor.opacity(0.2) : .clear,
                     in: RoundedRectangle(cornerRadius: 5))
+    }
+
+    static func inventoryLabel(_ observation: InstalledAppsObservation, device: DeviceSelection, now: Date) -> String {
+        let current = observation.refreshed(at: now)
+        guard device.lastObservation?.connectionState == .disconnected else { return current.label }
+        switch current.freshness {
+        case .current: return "Current inventory · connection last observed disconnected"
+        case .stale: return "Last observed · stale · connection last observed disconnected"
+        case .unknown: return "Unknown inventory · connection last observed disconnected"
+        }
     }
 }
 

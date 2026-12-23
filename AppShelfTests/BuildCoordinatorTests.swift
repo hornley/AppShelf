@@ -109,8 +109,10 @@ private actor FakeDevices: DeviceService {
     var discoveryIndex = 0
     var discoveryFailureDetail: String?
     var installCommandFailure: DeviceServiceCommandFailure?
+    var launchCommandFailure: DeviceServiceCommandFailure?
     var installFailureDetail = "install failed"
     var discoveryGate: AsyncGate?
+    var launchGate: AsyncGate?
     var queryGates: [Int: AsyncGate] = [:]
     var firstQueryAssertion: (@Sendable () async -> Bool)?
     var firstQueryAssertionPassed: Bool?
@@ -122,8 +124,10 @@ private actor FakeDevices: DeviceService {
     func configureDiscoveries(_ values: [[DeviceSelection]]) { discoverySequence = values; discoveryIndex = 0 }
     func configureDiscoveryFailure(_ detail: String?) { discoveryFailureDetail = detail }
     func configureInstallCommandFailure(_ failure: DeviceServiceCommandFailure?) { installCommandFailure = failure }
+    func configureLaunchCommandFailure(_ failure: DeviceServiceCommandFailure?) { launchCommandFailure = failure }
     func configureInstallFailureDetail(_ detail: String) { installFailureDetail = detail }
     func suspendDiscovery(on gate: AsyncGate) { discoveryGate = gate }
+    func suspendLaunch(on gate: AsyncGate) { launchGate = gate }
     func suspendQuery(_ index: Int, on gate: AsyncGate) { queryGates[index] = gate }
     func assertOnFirstQuery(_ assertion: @escaping @Sendable () async -> Bool) { firstQueryAssertion = assertion }
     func firstQueryPassedAssertion() -> Bool? { firstQueryAssertionPassed }
@@ -155,7 +159,11 @@ private actor FakeDevices: DeviceService {
         }
         apps = [DeviceApp(bundleID: mismatchIdentity ? "other.app" : "example.app", version: "1")]
     }
-    func launch(bundleID: String, deviceID: String) async throws { launches += 1; events.append("launch") }
+    func launch(bundleID: String, deviceID: String) async throws {
+        launches += 1; events.append("launch")
+        if let launchCommandFailure { throw launchCommandFailure }
+        if let launchGate { await launchGate.suspend() }
+    }
     func removeApp(bundleID: String, deviceID: String) async throws {
         events.append("remove:\(deviceID):\(bundleID)")
         if removalFailure { throw NSError(domain: "fixture", code: 3) }
@@ -365,6 +373,34 @@ final class BuildCoordinatorTests: XCTestCase {
         XCTAssertEqual(counts.0, 0); XCTAssertEqual(counts.1, 0)
     }
 
+    func testCancellingRunWhileInventoryFailsReturnsCancellation() async throws {
+        let logDirectory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: logDirectory) }
+        let (coordinator, devices, request, library) = try setup(builder: FakeBuilder(fail: false, hold: false),
+                                                                  logDirectory: logDirectory)
+        let gate = AsyncGate()
+        await devices.configure(queries: [[]], failing: [1])
+        await devices.suspendQuery(1, on: gate)
+        let task = Task { try await coordinator.run(request, device: testDevice, progress: { _, _ in }) }
+        let queryEntered = await gate.waitUntilEntered()
+        XCTAssertTrue(queryEntered)
+        await coordinator.cancel(operationID: request.operationID)
+        await gate.release()
+        do { _ = try await task.value; XCTFail("Expected cancellation") }
+        catch is CancellationError { }
+        catch { XCTFail("Expected cancellation, got \(error)") }
+
+        let snapshot = try await library.load()
+        XCTAssertEqual(snapshot.lastOperation?.stage, .cancelled)
+        XCTAssertNil(snapshot.lastOperation?.failureLogPath)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: logDirectory.path))
+        let recovery = await coordinator.recovery(for: request.operationID)
+        XCTAssertNil(recovery)
+        let events = await devices.recordedEvents()
+        XCTAssertEqual(events.filter { $0.hasPrefix("query:") }.count, 1)
+        XCTAssertFalse(events.contains("launch"))
+    }
+
     func testSuccessfulInstallSavesProvenanceAndUnchangedExpiryMessage() async throws {
         let oldExpiry = Date(timeIntervalSince1970: 2_000_000_000)
         let (coordinator, devices, request, library) = try setup(builder: FakeBuilder(fail: false, hold: false), previousExpiry: oldExpiry)
@@ -413,6 +449,60 @@ final class BuildCoordinatorTests: XCTestCase {
         do { try await task.value; XCTFail("Expected cancellation") } catch { }
         let counts = await devices.counts()
         XCTAssertEqual(counts.1, 0)
+    }
+
+    func testCancellingOpenWhileInventoryFailsReturnsCancellation() async throws {
+        let (coordinator, devices, _, _) = try setup(builder: FakeBuilder(fail: false, hold: false))
+        let gate = AsyncGate()
+        let operationID = UUID()
+        await devices.configure(queries: [[]], failing: [1])
+        await devices.suspendQuery(1, on: gate)
+        let task = Task {
+            try await coordinator.openInstalledApp(bundleID: "outside.app", operationID: operationID,
+                                                  device: testDevice) { _, _ in }
+        }
+        let queryEntered = await gate.waitUntilEntered()
+        XCTAssertTrue(queryEntered)
+        await coordinator.cancel(operationID: operationID)
+        await gate.release()
+        do { try await task.value; XCTFail("Expected cancellation") }
+        catch is CancellationError { }
+        catch { XCTFail("Expected cancellation, got \(error)") }
+    }
+
+    func testTypedOpenLaunchFailurePreservesCommandContext() async throws {
+        let (coordinator, devices, _, _) = try setup(builder: FakeBuilder(fail: false, hold: false))
+        await devices.configure(queries: [[DeviceApp(bundleID: "outside.app")]])
+        await devices.configureLaunchCommandFailure(DeviceServiceCommandFailure(
+            diagnostic: "Launch command was rejected", output: CommandOutput(stdout: "", stderr: "typed launch output", terminationStatus: 74),
+            summary: .devicectlDeviceProcessLaunch, category: .launch))
+        do {
+            try await coordinator.openInstalledApp(bundleID: "outside.app", operationID: UUID(), device: testDevice) { _, _ in }
+            XCTFail("Expected typed launch failure")
+        } catch let error as OperationError {
+            XCTAssertEqual(error.failureCommandSummary, .devicectlDeviceProcessLaunch)
+            XCTAssertEqual(error.failureCommandOutput?.terminationStatus, 74)
+            XCTAssertEqual(error.diagnostic, "Launch command was rejected")
+        }
+    }
+
+    func testCancellingUnmanagedOpenDuringLaunchDoesNotReportCompletion() async throws {
+        let (coordinator, devices, _, _) = try setup(builder: FakeBuilder(fail: false, hold: false))
+        let gate = AsyncGate()
+        let operationID = UUID()
+        await devices.configure(queries: [[DeviceApp(bundleID: "outside.app")]])
+        await devices.suspendLaunch(on: gate)
+        let task = Task {
+            try await coordinator.openInstalledApp(bundleID: "outside.app", operationID: operationID,
+                                                  device: testDevice) { _, _ in }
+        }
+        let launchEntered = await gate.waitUntilEntered()
+        XCTAssertTrue(launchEntered)
+        await coordinator.cancel(operationID: operationID)
+        await gate.release()
+        do { try await task.value; XCTFail("Expected cancellation") }
+        catch is CancellationError { }
+        catch { XCTFail("Expected cancellation, got \(error)") }
     }
 
     func testInstallFailureDoesNotLaunch() async throws {
@@ -518,9 +608,10 @@ final class BuildCoordinatorTests: XCTestCase {
         _ = try await coordinator.run(request, device: testDevice, progress: { _, _ in })
         let snapshot = try await library.load()
         let project = try XCTUnwrap(snapshot.projects.first)
+        let operationID = UUID()
         do {
-            try await coordinator.open(project: project, device: testDevice) { stage, _ in
-                if stage == .launching { withUnsafeCurrentTask { $0?.cancel() } }
+            try await coordinator.open(project: project, operationID: operationID, device: testDevice) { stage, _ in
+                if stage == .launching { await coordinator.cancel(operationID: operationID) }
             }
             XCTFail("Expected cancellation")
         } catch { }
@@ -541,6 +632,29 @@ final class BuildCoordinatorTests: XCTestCase {
         XCTAssertEqual(builder.buildCount, 0)
         let counts = await devices.counts()
         XCTAssertEqual(counts.0, 0)
+    }
+
+    func testCancellingDuringRecoveryInventoryReturnsCancellation() async throws {
+        let (coordinator, devices, request, library) = try setup(builder: FakeBuilder(fail: true, hold: false,
+            failureDetail: "Maximum number of apps for free development has been reached"))
+        let gate = AsyncGate()
+        await devices.configure(queries: [[DeviceApp(bundleID: "com.example.fixture")]])
+        await devices.suspendQuery(1, on: gate)
+        let task = Task { try await coordinator.run(request, device: testDevice, progress: { _, _ in }) }
+        let queryEntered = await gate.waitUntilEntered()
+        XCTAssertTrue(queryEntered)
+        await coordinator.cancel(operationID: request.operationID)
+        await gate.release()
+        do { _ = try await task.value; XCTFail("Expected cancellation") }
+        catch is CancellationError { }
+        catch { XCTFail("Expected cancellation, got \(error)") }
+
+        let snapshot = try await library.load()
+        XCTAssertEqual(snapshot.lastOperation?.stage, .cancelled)
+        let recovery = await coordinator.recovery(for: request.operationID)
+        XCTAssertNil(recovery)
+        let events = await devices.recordedEvents()
+        XCTAssertFalse(events.contains("launch"))
     }
 
     func testLimitFailurePersistsBeforeRefreshAndExposesOnlySuccessfulInventory() async throws {

@@ -334,7 +334,6 @@ final class ProjectLibraryViewModel: ObservableObject {
 
     func setSelectedDevice(_ device: DeviceSelection?) async {
         guard requireLoaded() else { return }
-        invalidateUpdateRequests()
         do { try await mutateLatest { $0.selectedDevice = device } }
         catch { recordFailure("AppShelf could not save the selected iPhone.", error: error) }
     }
@@ -476,18 +475,8 @@ final class ProjectLibraryViewModel: ObservableObject {
         for candidate in projects where candidate.kind == .xcodeProject || candidate.kind == .xcodeWorkspace {
             guard !Task.isCancelled else { return }
             guard let current = snapshot.projects.first(where: { $0.id == candidate.id }) else { continue }
-            await checkForUpdates(current)
+            _ = await checkForUpdates(current)
             guard !Task.isCancelled else { return }
-        }
-    }
-
-    private func invalidateUpdateRequests() {
-        for project in projects {
-            updateRequests[project.id] = UUID()
-            updateFailureOutputs.removeValue(forKey: project.id)
-            if case .checking? = updateChecks[project.id] {
-                updateChecks[project.id] = .unknown(nextStep: "Check for Updates to confirm the current project identity.", detail: nil)
-            }
         }
     }
 

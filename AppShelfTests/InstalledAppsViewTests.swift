@@ -192,6 +192,34 @@ final class InstalledAppsViewTests: XCTestCase {
         XCTAssertEqual(InstalledAppsView.visibleApps([app, duplicate, outside]), [app, outside])
     }
 
+    func testDisconnectedDeviceLabelsInventoryAndConnectionObservationsSeparately() {
+        let observedAt = Date(timeIntervalSince1970: 1_000)
+        let observation = InstalledAppsObservation(deviceID: selectedDeviceID, apps: [app], observedAt: observedAt,
+                                                   freshness: .current, refreshFailed: false)
+        let device = DeviceSelection(id: selectedDeviceID, name: "Fixture iPhone", platform: "iOS", pairingState: "paired",
+                                     lastObservation: DeviceObservation(observedAt: observedAt, connectionState: .disconnected,
+                                                                        transport: "usb"))
+
+        XCTAssertEqual(InstalledAppsView.inventoryLabel(observation, device: device, now: observedAt),
+                       "Current inventory · connection last observed disconnected")
+        XCTAssertEqual(InstalledAppsView.inventoryLabel(observation, device: device, now: observedAt.addingTimeInterval(120)),
+                       "Last observed · stale · connection last observed disconnected")
+    }
+
+    func testConnectedDeviceInventoryLabelAgesAtCurrentWindowBoundary() {
+        let observedAt = Date(timeIntervalSince1970: 1_000)
+        let observation = InstalledAppsObservation(deviceID: selectedDeviceID, apps: [app], observedAt: observedAt,
+                                                   freshness: .current, refreshFailed: false)
+        let device = DeviceSelection(id: selectedDeviceID, name: "Fixture iPhone", platform: "iOS", pairingState: "paired",
+                                     lastObservation: DeviceObservation(observedAt: observedAt, connectionState: .connected,
+                                                                        transport: "usb"))
+
+        XCTAssertEqual(InstalledAppsView.inventoryLabel(observation, device: device, now: observedAt.addingTimeInterval(119)),
+                       "Current")
+        XCTAssertEqual(InstalledAppsView.inventoryLabel(observation, device: device, now: observedAt.addingTimeInterval(120)),
+                       "Last observed · stale")
+    }
+
     func testManagedAppSelectionResolvesProjectInLibraryOrder() {
         let firstID = UUID()
         let secondID = UUID()
@@ -262,6 +290,39 @@ final class InstalledAppsViewTests: XCTestCase {
 
         XCTAssertNil(state.selectedProjectID)
         XCTAssertNil(state.matchingProjectID(for: app.bundleID, projects: [project]))
+    }
+
+    func testInventoryAndRoutingUseOnlyCurrentInspectedIdentity() {
+        var project = makeProject(name: "Fixture")
+        project.lastInstallation = InstallationProvenance(deviceID: selectedDeviceID, bundleID: app.bundleID,
+            artifactSHA256: "digest", embeddedProfileExpiry: nil, installedAt: .now, lastObservedAt: .now)
+        let observation = InstalledAppsObservation(deviceID: selectedDeviceID, apps: [app], observedAt: .now,
+                                                   freshness: .current, refreshFailed: false)
+        var state = LibrarySelectionState()
+        state.selectApp(app.bundleID, projects: [project])
+        state.receiveInspectedIdentities([:], projects: [project])
+        XCTAssertEqual(observation.status(for: state.inspectedIdentities[project.id], selectedDeviceID: selectedDeviceID), .unknown)
+        XCTAssertNil(state.selectedProjectID)
+
+        state.receiveInspectedIdentities([project.id: app.bundleID], projects: [project])
+        XCTAssertEqual(observation.status(for: state.inspectedIdentities[project.id], selectedDeviceID: selectedDeviceID), .installedObserved)
+        XCTAssertEqual(state.selectedProjectID, project.id)
+
+        state.receiveInspectedIdentities([:], projects: [project])
+        XCTAssertEqual(observation.status(for: state.inspectedIdentities[project.id], selectedDeviceID: selectedDeviceID), .unknown)
+        XCTAssertNil(state.selectedProjectID)
+    }
+
+    func testRetryFinalizationReplacesOnlyItsPendingResult() {
+        let operationID = UUID()
+        let pending = OperationResult(operationID: operationID, stage: .validating, message: "Retrying installation…", completedAt: .now, failureLogPath: nil)
+        let cancelled = OperationResult(operationID: operationID, stage: .cancelled, message: "Cancelled", completedAt: .now, failureLogPath: nil)
+        let newer = OperationResult(operationID: UUID(), stage: .completed, message: "Done", completedAt: .now, failureLogPath: nil)
+        let failed = OperationResult(operationID: operationID, stage: .failed, message: "Failed", completedAt: .now, failureLogPath: nil)
+
+        XCTAssertEqual(RetryResultFinalization.replacingPending(pending, with: cancelled)?.stage, .cancelled)
+        XCTAssertEqual(RetryResultFinalization.replacingPending(newer, with: cancelled)?.operationID, newer.operationID)
+        XCTAssertEqual(RetryResultFinalization.replacingPending(failed, with: cancelled)?.stage, .failed)
     }
 
     private func makeProject(name: String) -> TrustedProject {

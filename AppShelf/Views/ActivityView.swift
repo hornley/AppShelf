@@ -52,7 +52,7 @@ struct ActivityView: View {
                 Label(error, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange).font(.callout)
             }
             Text("Expiry and install details describe AppShelf’s last verified installation. Inventory is a separate observation.")
-                .font(.caption).foregroundStyle(.tertiary)
+                .font(.caption).foregroundStyle(.secondary)
         }
         .padding(.horizontal, 20).padding(.vertical, 12).frame(maxWidth: .infinity, alignment: .leading).background(.bar)
         .accessibilityElement(children: .contain)

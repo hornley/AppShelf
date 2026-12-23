@@ -45,7 +45,7 @@ struct ProjectRowView: View {
             }
             HStack(alignment: .top, spacing: 20) {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("INSTALLED STATUS").font(.caption2.weight(.semibold)).foregroundStyle(.tertiary)
+                    Text("INSTALLED STATUS").font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
                     TimelineView(.periodic(from: .now, by: 10)) { timeline in
                         Text(installedStatus(at: timeline.date)).font(.callout)
                     }
@@ -103,7 +103,7 @@ struct ProjectRowView: View {
 
     private func expirySummary(now: Date) -> some View {
         VStack(alignment: .leading, spacing: 3) {
-            Text("RECORDED SIGNING EXPIRY").font(.caption2.weight(.semibold)).foregroundStyle(.tertiary)
+            Text("RECORDED SIGNING EXPIRY").font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
             if let provenance = project.lastInstallation,
                case .lastAppShelfInstallation = provenanceState,
                let expiry = provenance.embeddedProfileExpiry {
