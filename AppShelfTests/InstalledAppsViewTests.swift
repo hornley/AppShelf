@@ -340,6 +340,21 @@ final class InstalledAppsViewTests: XCTestCase {
         XCTAssertEqual(preserved?.operationID, newer.operationID)
     }
 
+    func testProjectOpenCancellationKeepsProjectIdentity() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = ProjectLibraryStore(fileURL: directory.appendingPathComponent("library.json"))
+        let original = OperationResult(operationID: UUID(), stage: .failed, message: "Previous", completedAt: .now, failureLogPath: nil)
+        try await store.save(LibrarySnapshot(lastOperation: original))
+        let baseline = try await store.load().lastOperation
+        let projectID = UUID()
+        let cancelled = OperationResult(operationID: UUID(), stage: .cancelled, message: "Cancelled", completedAt: .now, failureLogPath: nil, projectID: projectID)
+        _ = try await OpenResultFinalization.finalize(cancelled, store: store, replacing: baseline)
+        let saved = try await store.load().lastOperation
+        XCTAssertEqual(saved?.operationID, cancelled.operationID)
+        XCTAssertEqual(saved?.projectID, projectID)
+    }
+
     func testRetryFinalizationReplacesOnlyItsPendingResult() {
         let operationID = UUID()
         let pending = OperationResult(operationID: operationID, stage: .validating, message: "Retrying installation…", completedAt: .now, failureLogPath: nil)

@@ -162,6 +162,7 @@ struct LibraryView: View {
     @State private var activeOperationID: UUID?
     @State private var activityOperationID: UUID?
     @State private var cancelledOpenOperations: Set<UUID> = []
+    @State private var openTask: Task<Void, Never>?
     @State private var activeAction: Action?
     @State private var operationRequest: BuildRequest?
     @State private var operationKind: OperationKind?
@@ -292,8 +293,8 @@ struct LibraryView: View {
         errorStateClear(); runningProjectID = UUID(); activeAction = .open
         let operationID = UUID(); activeOperationID = operationID; activityOperationID = operationID
         currentStage = .validating; stageMessage = "Checking that \(app.bundleID) is still installed…"
-        Task {
-            defer { cancelledOpenOperations.remove(operationID); if activeOperationID == operationID { runningProjectID = nil; activeOperationID = nil; activeAction = nil } }
+        openTask = Task {
+            defer { cancelledOpenOperations.remove(operationID); if activeOperationID == operationID { runningProjectID = nil; activeOperationID = nil; activeAction = nil; openTask = nil } }
             var originalResult: OperationResult?
             do {
                 originalResult = try await container.store.load().lastOperation
@@ -308,28 +309,20 @@ struct LibraryView: View {
                 container.record(OperationResult(operationID: operationID, stage: .completed, message: stageMessage, completedAt: .now, failureLogPath: nil))
             } catch is CancellationError {
                 guard activeOperationID == operationID else { return }
-                currentStage = .cancelled; stageMessage = "Opening \(app.bundleID) was cancelled."
-                let cancelledResult = OperationResult(operationID: operationID, stage: .cancelled, message: stageMessage, completedAt: .now, failureLogPath: nil)
-                guard activeOperationID == operationID else { return }
-                do {
-                    let saved = try await OpenResultFinalization.finalize(cancelledResult, store: container.store, replacing: originalResult)
-                    guard activeOperationID == operationID else { return }
-                    if let saved { container.record(saved) }
-                } catch {
-                    let snapshot = try? await container.store.load()
-                    guard activeOperationID == operationID else { return }
-                    if snapshot == nil || OpenResultFinalization.matches(snapshot?.lastOperation, original: originalResult) || snapshot?.lastOperation?.operationID == operationID {
-                        container.record(cancelledResult)
-                    }
-                }
+                await finishOpenCancellation(operationID: operationID, projectID: nil, message: "Opening \(app.bundleID) was cancelled.", original: originalResult)
             } catch {
                 if cancelledOpenOperations.contains(operationID) || activeOperationID != operationID {
-                    if activeOperationID == operationID { currentStage = .cancelled; stageMessage = "Operation cancelled; no later stage was started." }
+                    if activeOperationID == operationID {
+                        await finishOpenCancellation(operationID: operationID, projectID: nil, message: "Opening \(app.bundleID) was cancelled.", original: originalResult)
+                    }
                     return
                 }
-                await reportOpenFailure(error, operationID: operationID, device: device)
+                await reportOpenFailure(error, operationID: operationID, device: device, bundleID: app.bundleID, original: originalResult)
                 guard activeOperationID == operationID, !cancelledOpenOperations.contains(operationID) else { return }
                 await refreshInstalledApps(showAlert: false)
+                if activeOperationID == operationID, cancelledOpenOperations.contains(operationID) {
+                    await finishOpenCancellation(operationID: operationID, projectID: nil, message: "Opening \(app.bundleID) was cancelled.", original: originalResult)
+                }
             }
         }
     }
@@ -621,8 +614,8 @@ struct LibraryView: View {
         operationDevice = nil
         errorStateClear(); runningProjectID = project.id; activeAction = action
         let operationID = UUID(); activeOperationID = operationID; activityOperationID = operationID
-        Task {
-            defer { cancelledOpenOperations.remove(operationID); if activeOperationID == operationID { runningProjectID = nil; activeOperationID = nil; activeAction = nil } }
+        let task = Task {
+            defer { cancelledOpenOperations.remove(operationID); if activeOperationID == operationID { runningProjectID = nil; activeOperationID = nil; activeAction = nil; if action == .open { openTask = nil } } }
             var originalResult: OperationResult?
             do {
                 if action == .open {
@@ -661,25 +654,15 @@ struct LibraryView: View {
                     else { container.record(cancelledResult) }
                     return
                 }
-                do {
-                    let saved = try await OpenResultFinalization.finalize(cancelledResult, store: container.store, replacing: originalResult)
-                    guard activeOperationID == operationID else { return }
-                    if let saved { container.record(saved) }
-                } catch {
-                    let snapshot = try? await container.store.load()
-                    guard activeOperationID == operationID else { return }
-                    if snapshot == nil || OpenResultFinalization.matches(snapshot?.lastOperation, original: originalResult) || snapshot?.lastOperation?.operationID == operationID {
-                        container.record(cancelledResult)
-                    }
-                }
+                await finishOpenCancellation(operationID: operationID, projectID: project.id, message: stageMessage, original: originalResult)
             } catch {
                 if action == .open {
                     guard activeOperationID == operationID else { return }
                     if cancelledOpenOperations.contains(operationID) {
-                        currentStage = .cancelled; stageMessage = "Operation cancelled; no later stage was started."
+                        await finishOpenCancellation(operationID: operationID, projectID: project.id, message: "Operation cancelled; no later stage was started.", original: originalResult)
                         return
                     }
-                    await reportOpenFailure(error, operationID: operationID, device: device, projectID: project.id)
+                    await reportOpenFailure(error, operationID: operationID, device: device, projectID: project.id, bundleID: project.lastInstallation?.bundleID, original: originalResult)
                     return
                 }
                 guard activeOperationID == operationID else { return }
@@ -713,9 +696,27 @@ struct LibraryView: View {
                 }
             }
         }
+        if action == .open { openTask = task }
     }
 
-    private func reportOpenFailure(_ error: Error, operationID: UUID, device: DeviceSelection, projectID: UUID? = nil) async {
+    private func finishOpenCancellation(operationID: UUID, projectID: UUID?, message: String, original: OperationResult?) async {
+        guard activeOperationID == operationID else { return }
+        currentStage = .cancelled; stageMessage = message
+        let result = OperationResult(operationID: operationID, stage: .cancelled, message: message, completedAt: .now, failureLogPath: nil, projectID: projectID)
+        do {
+            let saved = try await OpenResultFinalization.finalize(result, store: container.store, replacing: original)
+            guard activeOperationID == operationID else { return }
+            if let saved { container.record(saved) }
+        } catch {
+            let snapshot = try? await container.store.load()
+            guard activeOperationID == operationID else { return }
+            if snapshot == nil || OpenResultFinalization.matches(snapshot?.lastOperation, original: original) || snapshot?.lastOperation?.operationID == operationID {
+                container.record(result)
+            }
+        }
+    }
+
+    private func reportOpenFailure(_ error: Error, operationID: UUID, device: DeviceSelection, projectID: UUID? = nil, bundleID: String? = nil, original: OperationResult?) async {
         guard activeOperationID == operationID, !cancelledOpenOperations.contains(operationID) else { return }
         let operationError = error as? OperationError
         let commandFailure = error as? DeviceServiceCommandFailure
@@ -729,7 +730,10 @@ struct LibraryView: View {
                 commandSummary: operationError?.failureCommandSummary ?? commandFailure?.summary,
                 sensitivePaths: operationError?.failureSensitivePaths ?? commandFailure?.sensitivePaths ?? []), operationID: operationID)
         guard activeOperationID == operationID else { return }
-        if cancelledOpenOperations.contains(operationID) { currentStage = .cancelled; stageMessage = "Operation cancelled; no later stage was started."; return }
+        if cancelledOpenOperations.contains(operationID) {
+            await finishOpenCancellation(operationID: operationID, projectID: projectID, message: bundleID.map { "Opening \($0) was cancelled." } ?? "Operation cancelled; no later stage was started.", original: original)
+            return
+        }
         currentStage = .failed
         stageMessage = failureMessage
         container.record(OperationResult(operationID: operationID, stage: .failed, message: failureMessage, completedAt: .now, failureLogPath: logPath, projectID: projectID))
@@ -835,17 +839,17 @@ struct LibraryView: View {
         let hadActiveWork = recoveryPending || activeOperationID != nil
         let cancelledDeviceID = deviceModel.selectedDeviceID
         let cancelledDevice = operationDevice ?? deviceModel.selectedDevice
-        let pendingTask = recoveryTask
+        let cancellingOpen = activeAction == .open
+        let pendingTask = cancellingOpen ? openTask : recoveryTask
         let originalResult = container.lastOperation?.operationID == operationID ? container.lastOperation : nil
         let projectID = operationRequest?.project.id ?? runningProjectID ?? (originalResult?.operationID == operationID ? originalResult?.projectID : nil)
         let inventoryRequestID = inventoryRefreshFlow.requestID
         if hadActiveWork { recoveryTaskID = nil }
-        pendingTask?.cancel()
+        if !cancellingOpen { pendingTask?.cancel() }
         recoveryTask = nil
         recoveryPending = hadActiveWork && operationID != nil
         if !recoveryPending { runningProjectID = nil }
-        activeOperationID = nil
-        activeAction = nil
+        if !cancellingOpen { activeOperationID = nil; activeAction = nil }
         operationRequest = nil
         operationKind = nil
         operationDevice = nil
@@ -876,7 +880,7 @@ struct LibraryView: View {
                 await pendingTask?.value
                 let cancelledResult = OperationResult(operationID: operationID, stage: .cancelled,
                     message: reason, completedAt: .now, failureLogPath: nil, projectID: projectID)
-                let result = await RetryResultFinalization.finalize(cancelledResult, store: container.store, replacing: originalResult)
+                let result = cancellingOpen ? nil : await RetryResultFinalization.finalize(cancelledResult, store: container.store, replacing: originalResult)
                 guard recoveryTaskID == cancellationID, activeOperationID == nil else { return }
                 if let result {
                     container.record(result)
