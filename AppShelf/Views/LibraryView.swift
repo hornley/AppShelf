@@ -157,6 +157,7 @@ struct LibraryView: View {
     @State private var confirmationApp: InstalledApp?
     @State private var recoveryTask: Task<Void, Never>?
     @State private var recoveryPending = false
+    @State private var recoveryCancellationPending = false
     @State private var recoveryTaskID: UUID?
     @State private var presentedDeviceRefreshErrorAt: Date?
     @State private var projectFailureLogPath: String?
@@ -695,6 +696,7 @@ struct LibraryView: View {
     private func errorStateClear() { alertState = nil; currentStage = .idle; stageMessage = "" }
 
     private func invalidateRecoveryState() {
+        guard !recoveryCancellationPending else { return }
         recoveryTask?.cancel()
         recoveryTask = nil
         recoveryTaskID = nil
@@ -770,6 +772,7 @@ struct LibraryView: View {
     }
 
     private func cancelRecoveryWork(reason: String = "Operation cancelled because the selected iPhone changed.") {
+        guard !recoveryCancellationPending else { return }
         let operationID = activeOperationID ?? recovery?.recovery.operationID
         if activeAction == .open, let operationID { cancelledOpenOperations.insert(operationID) }
         let hadActiveWork = recoveryPending || activeOperationID != nil
@@ -782,8 +785,8 @@ struct LibraryView: View {
         if hadActiveWork { recoveryTaskID = nil }
         pendingTask?.cancel()
         recoveryTask = nil
-        recoveryPending = false
-        runningProjectID = nil
+        recoveryPending = hadActiveWork && operationID != nil
+        if !recoveryPending { runningProjectID = nil }
         activeOperationID = nil
         activeAction = nil
         operationRequest = nil
@@ -801,7 +804,17 @@ struct LibraryView: View {
         if hadActiveWork, let operationID {
             let cancellationID = UUID()
             recoveryTaskID = cancellationID
+            recoveryCancellationPending = true
             Task {
+                defer {
+                    if recoveryTaskID == cancellationID {
+                        recoveryCancellationPending = false
+                        recoveryPending = false
+                        runningProjectID = nil
+                        recoveryTask = nil
+                        recoveryTaskID = nil
+                    }
+                }
                 await container.coordinator.cancel(operationID: operationID)
                 await pendingTask?.value
                 let cancelledResult = OperationResult(operationID: operationID, stage: .cancelled,
@@ -818,7 +831,6 @@ struct LibraryView: View {
                 let observation = await container.installedAppsObservation(on: device)
                 guard recoveryTaskID == cancellationID, inventoryRefreshFlow.requestID == inventoryRequestID, deviceModel.selectedDeviceID == cancelledDeviceID else { return }
                 inventory = observation
-                recoveryTaskID = nil
             }
         }
     }
