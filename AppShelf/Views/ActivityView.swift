@@ -12,6 +12,7 @@ struct ActivityView: View {
     let canReviewInstalledApps: Bool
     let recoveryBusy: Bool
     let recoveryBusyMessage: String
+    let recoveryCancellationPending: Bool
     let onCancelRecovery: () -> Void
 
     var body: some View {
@@ -25,6 +26,7 @@ struct ActivityView: View {
                     Spacer()
                     Button("Cancel Recovery", action: onCancelRecovery)
                         .keyboardShortcut(.cancelAction)
+                        .disabled(recoveryCancellationPending)
                 }
             } else if stage != .idle {
                 HStack(spacing: 8) {

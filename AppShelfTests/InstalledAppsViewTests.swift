@@ -315,6 +315,31 @@ final class InstalledAppsViewTests: XCTestCase {
         XCTAssertNil(state.selectedProjectID)
     }
 
+    func testOpenCancellationPersistsWithoutReplacingNewerOperation() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appendingPathComponent("library.json")
+        let store = ProjectLibraryStore(fileURL: file)
+        let original = OperationResult(operationID: UUID(), stage: .completed, message: "Previous", completedAt: .now, failureLogPath: nil)
+        let cancelled = OperationResult(operationID: UUID(), stage: .cancelled, message: "Opening outside.app was cancelled.", completedAt: .now, failureLogPath: nil)
+        try await store.save(LibrarySnapshot(lastOperation: original))
+        let baseline = try await store.load().lastOperation
+
+        let result = try await OpenResultFinalization.finalize(cancelled, store: store, replacing: baseline)
+        let reloaded = try await ProjectLibraryStore(fileURL: file).load().lastOperation
+        XCTAssertEqual(result?.operationID, cancelled.operationID)
+        XCTAssertEqual(reloaded?.stage, .cancelled)
+        XCTAssertEqual(reloaded?.message, cancelled.message)
+        XCTAssertNil(reloaded?.projectID)
+
+        let newer = OperationResult(operationID: UUID(), stage: .completed, message: "Newer", completedAt: .now, failureLogPath: nil)
+        try await store.save(LibrarySnapshot(lastOperation: newer))
+        let staleResult = try await OpenResultFinalization.finalize(cancelled, store: store, replacing: baseline)
+        let preserved = try await store.load().lastOperation
+        XCTAssertNil(staleResult)
+        XCTAssertEqual(preserved?.operationID, newer.operationID)
+    }
+
     func testRetryFinalizationReplacesOnlyItsPendingResult() {
         let operationID = UUID()
         let pending = OperationResult(operationID: operationID, stage: .validating, message: "Retrying installation…", completedAt: .now, failureLogPath: nil)
