@@ -59,6 +59,72 @@ struct InstalledAppsRefreshFlow {
     }
 }
 
+enum RetryResultFinalization {
+    static func isPending(_ result: OperationResult?, operationID: UUID) -> Bool {
+        result?.operationID == operationID && result?.stage == .validating && result?.message == "Retrying installation…"
+    }
+
+    static func interrupted(_ result: OperationResult) -> OperationResult {
+        OperationResult(operationID: result.operationID, stage: .failed,
+                        message: "The installation retry was interrupted. Refresh installed apps before trying again.",
+                        completedAt: result.completedAt, failureLogPath: nil, projectID: result.projectID)
+    }
+
+    static func terminal(_ current: OperationResult?, operationID: UUID) -> OperationResult? {
+        guard let current, current.operationID == operationID else { return nil }
+        if isPending(current, operationID: operationID) { return interrupted(current) }
+        return current.stage == .validating ? nil : current
+    }
+
+    static func replacingPending(_ current: OperationResult?, with result: OperationResult) -> OperationResult? {
+        guard isPending(current, operationID: result.operationID) else { return current }
+        return result
+    }
+
+    static func matchesOriginalFailure(_ current: OperationResult?, original: OperationResult?, operationID: UUID) -> Bool {
+        guard let current, let original, original.operationID == operationID, original.stage == .failed else { return false }
+        return current.operationID == original.operationID && current.stage == original.stage &&
+            current.completedAt.timeIntervalSince1970.rounded(.down) == original.completedAt.timeIntervalSince1970.rounded(.down) &&
+            current.message == original.message && current.failureLogPath == original.failureLogPath &&
+            current.projectID == original.projectID && current.inventoryRefreshFailure == original.inventoryRefreshFailure
+    }
+
+    static func finalize(_ result: OperationResult, store: any LibraryStore, replacing original: OperationResult? = nil) async -> OperationResult? {
+        let snapshot: LibrarySnapshot?
+        do {
+            snapshot = try await store.update { snapshot in
+                if snapshot.lastOperation == nil || matchesOriginalFailure(snapshot.lastOperation, original: original, operationID: result.operationID) {
+                    snapshot.lastOperation = result
+                } else {
+                    snapshot.lastOperation = replacingPending(snapshot.lastOperation, with: result)
+                }
+            }
+        } catch {
+            snapshot = try? await store.load()
+        }
+        return terminal(snapshot?.lastOperation, operationID: result.operationID) ?? (snapshot == nil ? interrupted(result) : nil)
+    }
+}
+
+enum OpenResultFinalization {
+    static func matches(_ current: OperationResult?, original: OperationResult?) -> Bool {
+        guard let current else { return original == nil }
+        guard let original else { return false }
+        return current.operationID == original.operationID && current.stage == original.stage &&
+            current.message == original.message && current.completedAt == original.completedAt &&
+            current.failureLogPath == original.failureLogPath && current.projectID == original.projectID &&
+            current.inventoryRefreshFailure == original.inventoryRefreshFailure
+    }
+
+    static func finalize(_ result: OperationResult, store: any LibraryStore, replacing original: OperationResult?) async throws -> OperationResult? {
+        let snapshot = try await store.update { snapshot in
+            let current = snapshot.lastOperation
+            if matches(current, original: original) || current?.operationID == result.operationID { snapshot.lastOperation = result }
+        }
+        return snapshot.lastOperation?.operationID == result.operationID ? snapshot.lastOperation : nil
+    }
+}
+
 struct LibrarySelectionState: Equatable {
     private(set) var selectedProjectID: UUID?
     private(set) var selectedAppBundleID: String?
@@ -89,12 +155,14 @@ struct LibraryView: View {
     @ObservedObject var container: AppContainer
     @ObservedObject private var projectModel: ProjectLibraryViewModel
     @State private var selection = LibrarySelectionState()
-    @State private var projectBundleIdentifiers: [UUID: String] = [:]
     @State private var settingsProject: TrustedProject?
     @State private var runningProjectID: UUID?
     @State private var currentStage: OperationStage = .idle
     @State private var stageMessage = ""
     @State private var activeOperationID: UUID?
+    @State private var activityOperationID: UUID?
+    @State private var cancelledOpenOperations: Set<UUID> = []
+    @State private var openTask: Task<Void, Never>?
     @State private var activeAction: Action?
     @State private var operationRequest: BuildRequest?
     @State private var operationKind: OperationKind?
@@ -109,6 +177,7 @@ struct LibraryView: View {
     @State private var confirmationApp: InstalledApp?
     @State private var recoveryTask: Task<Void, Never>?
     @State private var recoveryPending = false
+    @State private var recoveryCancellationPending = false
     @State private var recoveryTaskID: UUID?
     @State private var presentedDeviceRefreshErrorAt: Date?
     @State private var projectFailureLogPath: String?
@@ -149,7 +218,7 @@ struct LibraryView: View {
     }
 
     private func projectInventoryStatus(_ project: TrustedProject, now: Date) -> ProjectInventoryStatus {
-        inventory?.status(for: projectBundleIdentifiers[project.id], selectedDeviceID: deviceModel.selectedDeviceID, now: now) ?? .unknown
+        inventory?.status(for: selection.inspectedIdentities[project.id], selectedDeviceID: deviceModel.selectedDeviceID, now: now) ?? .unknown
     }
 
     private func projectInventoryColor(_ project: TrustedProject, now: Date) -> Color {
@@ -207,6 +276,9 @@ struct LibraryView: View {
             Button("Open", systemImage: "arrow.up.forward.app") { openInstalledApp(app) }
                 .buttonStyle(.borderedProminent)
                 .disabled(runningProjectID != nil || recoveryPending || deviceModel.selectedDevice == nil || currentInventory?.isCurrent != true)
+            if activeAction == .open, activeOperationID != nil {
+                Button("Cancel", action: cancel).keyboardShortcut(.cancelAction)
+            }
             Spacer()
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -219,18 +291,38 @@ struct LibraryView: View {
         operationKind = nil
         operationDevice = nil
         errorStateClear(); runningProjectID = UUID(); activeAction = .open
-        let operationID = UUID(); activeOperationID = operationID
-        Task {
-            defer { runningProjectID = nil; activeOperationID = nil; activeAction = nil }
+        let operationID = UUID(); activeOperationID = operationID; activityOperationID = operationID
+        currentStage = .validating; stageMessage = "Checking that \(app.bundleID) is still installed…"
+        openTask = Task {
+            defer { cancelledOpenOperations.remove(operationID); if activeOperationID == operationID { runningProjectID = nil; activeOperationID = nil; activeAction = nil; openTask = nil } }
+            var originalResult: OperationResult?
             do {
+                originalResult = try await container.store.load().lastOperation
+                guard activeOperationID == operationID else { return }
+                if cancelledOpenOperations.contains(operationID) { throw CancellationError() }
                 try await container.coordinator.openInstalledApp(bundleID: app.bundleID, operationID: operationID, device: device) { stage, message in
-                    await MainActor.run { currentStage = stage; stageMessage = message }
+                    await MainActor.run { if activeOperationID == operationID { currentStage = stage; stageMessage = message } }
                 }
-                container.record(OperationResult(operationID: operationID, stage: .completed, message: "Opened \(app.bundleID).", completedAt: .now, failureLogPath: nil))
+                guard activeOperationID == operationID else { return }
+                if cancelledOpenOperations.contains(operationID) { throw CancellationError() }
+                currentStage = .completed; stageMessage = "Opened \(app.bundleID)."
+                container.record(OperationResult(operationID: operationID, stage: .completed, message: stageMessage, completedAt: .now, failureLogPath: nil))
+            } catch is CancellationError {
+                guard activeOperationID == operationID else { return }
+                await finishOpenCancellation(operationID: operationID, projectID: nil, message: "Opening \(app.bundleID) was cancelled.", original: originalResult)
             } catch {
-                currentStage = .failed
-                alertState = AppShelfAlert(title: "Could not open app", message: (error as? OperationError)?.userMessage ?? "AppShelf could not open the app.", nextStep: (error as? OperationError)?.nextStep ?? "Refresh installed apps and try again.", logPath: nil)
+                if cancelledOpenOperations.contains(operationID) || activeOperationID != operationID {
+                    if activeOperationID == operationID {
+                        await finishOpenCancellation(operationID: operationID, projectID: nil, message: "Opening \(app.bundleID) was cancelled.", original: originalResult)
+                    }
+                    return
+                }
+                await reportOpenFailure(error, operationID: operationID, device: device, bundleID: app.bundleID, original: originalResult)
+                guard activeOperationID == operationID, !cancelledOpenOperations.contains(operationID) else { return }
                 await refreshInstalledApps(showAlert: false)
+                if activeOperationID == operationID, cancelledOpenOperations.contains(operationID) {
+                    await finishOpenCancellation(operationID: operationID, projectID: nil, message: "Opening \(app.bundleID) was cancelled.", original: originalResult)
+                }
             }
         }
     }
@@ -410,7 +502,6 @@ struct LibraryView: View {
             selection.receiveInspectedIdentities(identifiers, projects: projectModel.projects)
         }
         .task(id: projectModel.projects.map { "\($0.id)-\($0.bookmark.displayPath)-\($0.bookmark.data.base64EncodedString())-\($0.buildSettings.scheme)-\($0.buildSettings.configuration)-\(String(describing: projectModel.updateChecks[$0.id]))-\(String(describing: projectModel.inspections[$0.id]))" }.joined()) {
-            var identifiers: [UUID: String] = [:]
             var inspectedIdentifiers: [UUID: String] = [:]
             for project in projectModel.projects {
                 let inspectedBundleID = await projectModel.bundleIdentifier(for: project)
@@ -418,12 +509,8 @@ struct LibraryView: View {
                 if let inspectedBundleID {
                     inspectedIdentifiers[project.id] = inspectedBundleID
                 }
-                if let bundleID = inspectedBundleID ?? project.lastInstallation?.bundleID {
-                    identifiers[project.id] = bundleID
-                }
             }
             guard !Task.isCancelled else { return }
-            projectBundleIdentifiers = identifiers
             selection.receiveInspectedIdentities(inspectedIdentifiers, projects: projectModel.projects)
         }
         .onChange(of: deviceModel.selectedDeviceID) { _, _ in
@@ -436,6 +523,7 @@ struct LibraryView: View {
             operationRequest = nil
             operationKind = nil
             operationDevice = nil
+            Task { await container.persistDeviceSelection() }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWorkspace.didWakeNotification)) { _ in
             Task { await deviceModel.refresh(); await container.persistDeviceSelection(); await refreshInstalledApps() }
@@ -465,17 +553,18 @@ struct LibraryView: View {
     }
 
     private var activityView: some View {
-        ActivityView(stage: currentStage, message: stageMessage, result: container.lastOperation,
+        ActivityView(stage: currentStage, message: stageMessage, result: container.lastOperation, activeOperationID: activityOperationID,
                      error: nil, onRevealLog: { revealLog() }, onDismissError: {},
                      onReviewInstalledApps: { openRecoveryReview() },
                      canReviewInstalledApps: recovery != nil && selectedRecoveryBundleID == nil && recovery?.recovery.deviceID == deviceModel.selectedDeviceID,
                      recoveryBusy: recoveryPending,
                      recoveryBusyMessage: recoveryBusyMessage,
-                     onCancelRecovery: { cancelRecoveryWork(reason: "Recovery cancelled; no app was removed.") })
+                     recoveryCancellationPending: recoveryCancellationPending,
+                     onCancelRecovery: { cancel() })
     }
 
     private var recoveryBusyMessage: String {
-        "Removing, verifying, and resuming installation…"
+        recoveryCancellationPending ? "Cancelling…" : "Removing, verifying, and resuming installation…"
     }
 
     private func showDeviceRefreshFailureIfNeeded() {
@@ -503,7 +592,7 @@ struct LibraryView: View {
         ProjectRowView(project: project, projectModel: projectModel, device: deviceModel.selectedDevice,
                        lastOperation: container.lastOperation, appObservation: inventory,
                        isRunning: runningProjectID == project.id, stage: currentStage, stageMessage: stageMessage,
-                       canCancel: activeAction != .open, isBusy: runningProjectID != nil || recoveryPending,
+                       canCancel: activeOperationID != nil, isBusy: runningProjectID != nil || recoveryPending,
                        onSettings: { settingsProject = project }, onLocate: { locate(project) },
                        onOpen: { operate(project, action: .open) }, onBuild: { operate(project, action: .build) },
                        onRenew: { operate(project, action: .renew) }, onCancel: { cancel() })
@@ -524,13 +613,20 @@ struct LibraryView: View {
         operationKind = nil
         operationDevice = nil
         errorStateClear(); runningProjectID = project.id; activeAction = action
-        let operationID = UUID(); activeOperationID = operationID
-        Task {
-            defer { runningProjectID = nil; activeOperationID = nil; activeAction = nil }
+        let operationID = UUID(); activeOperationID = operationID; activityOperationID = operationID
+        let task = Task {
+            defer { cancelledOpenOperations.remove(operationID); if activeOperationID == operationID { runningProjectID = nil; activeOperationID = nil; activeAction = nil; if action == .open { openTask = nil } } }
+            var originalResult: OperationResult?
             do {
                 if action == .open {
                     currentStage = .validating; stageMessage = "Checking the selected iPhone and last AppShelf installation…"
-                    try await container.coordinator.open(project: project, device: device) { stage, message in await MainActor.run { currentStage = stage; stageMessage = message } }
+                    originalResult = try await container.store.load().lastOperation
+                    guard activeOperationID == operationID else { return }
+                    if cancelledOpenOperations.contains(operationID) { throw CancellationError() }
+                    try await container.coordinator.open(project: project, operationID: operationID, device: device) { stage, message in await MainActor.run { if activeOperationID == operationID { currentStage = stage; stageMessage = message } } }
+                    guard activeOperationID == operationID else { return }
+                    if cancelledOpenOperations.contains(operationID) { throw CancellationError() }
+                    currentStage = .completed; stageMessage = "Opened \(project.name)."
                     container.record(OperationResult(operationID: operationID, stage: .completed, message: stageMessage, completedAt: .now, failureLogPath: nil, projectID: project.id))
                 } else {
                     let resolved = try ProjectBookmarkAccess.resolve(project.bookmark)
@@ -539,35 +635,110 @@ struct LibraryView: View {
                                                derivedDataURL: BuildCoordinator.derivedDataDirectory(for: project), destinationDeviceID: device.id)
                     let kind: OperationKind = action == .build ? .buildAndInstall : .renewAndInstall
                     operationRequest = request; operationKind = kind; operationDevice = device
-                    let outcome = try await container.coordinator.run(request, operationKind: kind, device: device) { stage, message in await MainActor.run { currentStage = stage; stageMessage = message } }
+                    let outcome = try await container.coordinator.run(request, operationKind: kind, device: device) { stage, message in await MainActor.run { if activeOperationID == operationID { currentStage = stage; stageMessage = message } } }
+                    guard activeOperationID == operationID else { return }
                     container.record(outcome.result); operationRequest = nil; operationKind = nil; operationDevice = nil
-                    await projectModel.load(); await container.refreshOperation(); await refreshInstalledApps()
+                    await projectModel.load()
+                    guard activeOperationID == operationID else { return }
+                    await refreshInstalledApps()
                 }
             } catch is CancellationError {
+                guard activeOperationID == operationID else { return }
                 currentStage = .cancelled; stageMessage = "Operation cancelled; no later stage was started."
+                let cancelledResult = OperationResult(operationID: operationID, stage: .cancelled, message: stageMessage,
+                    completedAt: .now, failureLogPath: nil, projectID: project.id)
+                if action != .open {
+                    let saved = try? await container.store.load().lastOperation
+                    guard activeOperationID == operationID else { return }
+                    if let saved, saved.operationID == operationID, saved.stage == .cancelled { container.record(saved) }
+                    else { container.record(cancelledResult) }
+                    return
+                }
+                await finishOpenCancellation(operationID: operationID, projectID: project.id, message: stageMessage, original: originalResult)
             } catch {
-                await container.refreshOperation(); currentStage = .failed
+                if action == .open {
+                    guard activeOperationID == operationID else { return }
+                    if cancelledOpenOperations.contains(operationID) {
+                        await finishOpenCancellation(operationID: operationID, projectID: project.id, message: "Operation cancelled; no later stage was started.", original: originalResult)
+                        return
+                    }
+                    await reportOpenFailure(error, operationID: operationID, device: device, projectID: project.id, bundleID: project.lastInstallation?.bundleID, original: originalResult)
+                    return
+                }
+                guard activeOperationID == operationID else { return }
+                let savedSnapshot = try? await container.store.load()
+                let savedResult = savedSnapshot?.lastOperation
+                guard activeOperationID == operationID else { return }
+                let currentResult = savedResult?.operationID == operationID ? savedResult : nil
+                if let currentResult { container.record(currentResult) }
+                currentStage = .failed
                 stageMessage = (error as? OperationError)?.userMessage ?? "AppShelf could not complete the operation."
                 let availableRecovery = await container.coordinator.recovery(for: operationID)
+                guard activeOperationID == operationID else { return }
                 if let opError = error as? OperationError {
-                    let recoveryStep = container.lastOperation?.inventoryRefreshFailure ?? (opError.category == .freeAccountAppLimit && availableRecovery == nil
+                    let recoveryStep = currentResult?.inventoryRefreshFailure ?? (opError.category == .freeAccountAppLimit && availableRecovery == nil
                         ? "Reconnect the iPhone and refresh its installed apps. AppShelf did not make any removal available."
                         : opError.nextStep
                     )
                     if let availableRecovery {
                         self.recovery = RecoverySheetState(recovery: availableRecovery)
                     }
-                    alertState = AppShelfAlert(title: "Operation failed", message: opError.userMessage, nextStep: recoveryStep, logPath: container.lastOperation?.failureLogPath,
+                    alertState = AppShelfAlert(title: "Operation failed", message: opError.userMessage, nextStep: recoveryStep, logPath: currentResult?.failureLogPath,
                                                recoveryOperationID: opError.category == .freeAccountAppLimit ? availableRecovery?.operationID : nil)
-                } else { alertState = AppShelfAlert(title: "Operation failed", message: "AppShelf could not complete the operation.", nextStep: "Review the activity details and try again.", logPath: container.lastOperation?.failureLogPath) }
+                } else { alertState = AppShelfAlert(title: "Operation failed", message: "AppShelf could not complete the operation.", nextStep: "Review the activity details and try again.", logPath: currentResult?.failureLogPath) }
                 if let selectedDevice = deviceModel.selectedDevice, selectedDevice.id == device.id {
-                    inventory = await container.installedAppsObservation(
+                    let observation = await container.installedAppsObservation(
                         on: selectedDevice,
-                        refreshFailed: container.lastOperation?.inventoryRefreshFailure != nil
+                        refreshFailed: currentResult?.inventoryRefreshFailure != nil
                     )
+                    guard activeOperationID == operationID, deviceModel.selectedDeviceID == device.id else { return }
+                    inventory = observation
                 }
             }
         }
+        if action == .open { openTask = task }
+    }
+
+    private func finishOpenCancellation(operationID: UUID, projectID: UUID?, message: String, original: OperationResult?) async {
+        guard activeOperationID == operationID else { return }
+        currentStage = .cancelled; stageMessage = message
+        let result = OperationResult(operationID: operationID, stage: .cancelled, message: message, completedAt: .now, failureLogPath: nil, projectID: projectID)
+        do {
+            let saved = try await OpenResultFinalization.finalize(result, store: container.store, replacing: original)
+            guard activeOperationID == operationID else { return }
+            if let saved { container.record(saved) }
+        } catch {
+            let snapshot = try? await container.store.load()
+            guard activeOperationID == operationID else { return }
+            if snapshot == nil || OpenResultFinalization.matches(snapshot?.lastOperation, original: original) || snapshot?.lastOperation?.operationID == operationID {
+                container.record(result)
+            }
+        }
+    }
+
+    private func reportOpenFailure(_ error: Error, operationID: UUID, device: DeviceSelection, projectID: UUID? = nil, bundleID: String? = nil, original: OperationResult?) async {
+        guard activeOperationID == operationID, !cancelledOpenOperations.contains(operationID) else { return }
+        let operationError = error as? OperationError
+        let commandFailure = error as? DeviceServiceCommandFailure
+        let failureMessage = operationError?.category == .launch ? "AppShelf could not open the app." : (operationError?.userMessage ?? "AppShelf could not open the app.")
+        let failureStage = currentStage
+        let logPath = await container.saveDiagnosticLog(stage: failureStage, message: failureMessage,
+            detail: operationError?.diagnostic ?? error.localizedDescription,
+            commandOutput: operationError?.failureCommandOutput ?? commandFailure?.output,
+            context: FailureLogContext(operationKind: .open, category: operationError?.failureLogCategory ?? commandFailure?.category ?? .operationFailure,
+                device: FailureDeviceContext(name: device.name, identifier: device.id),
+                commandSummary: operationError?.failureCommandSummary ?? commandFailure?.summary,
+                sensitivePaths: operationError?.failureSensitivePaths ?? commandFailure?.sensitivePaths ?? []), operationID: operationID)
+        guard activeOperationID == operationID else { return }
+        if cancelledOpenOperations.contains(operationID) {
+            await finishOpenCancellation(operationID: operationID, projectID: projectID, message: bundleID.map { "Opening \($0) was cancelled." } ?? "Operation cancelled; no later stage was started.", original: original)
+            return
+        }
+        currentStage = .failed
+        stageMessage = failureMessage
+        container.record(OperationResult(operationID: operationID, stage: .failed, message: failureMessage, completedAt: .now, failureLogPath: logPath, projectID: projectID))
+        alertState = AppShelfAlert(title: "Could not open app", message: failureMessage,
+            nextStep: operationError?.nextStep ?? "Refresh installed apps and try again.", logPath: logPath)
     }
 
     private func allowPendingTrust() {
@@ -586,6 +757,7 @@ struct LibraryView: View {
     private func errorStateClear() { alertState = nil; currentStage = .idle; stageMessage = "" }
 
     private func invalidateRecoveryState() {
+        guard !recoveryCancellationPending else { return }
         recoveryTask?.cancel()
         recoveryTask = nil
         recoveryTaskID = nil
@@ -597,7 +769,12 @@ struct LibraryView: View {
     }
 
     private func cancel() {
+        if recoveryTask != nil {
+            cancelRecoveryWork(reason: recoveryPending ? "Recovery cancelled; removal may have started. Refresh installed apps to verify." : "Installation retry cancelled; the selected app was removed.")
+            return
+        }
         guard let activeOperationID else { return }
+        if activeAction == .open { cancelledOpenOperations.insert(activeOperationID) }
         if recoveryPending { recoveryTask?.cancel() }
         Task { await container.coordinator.cancel(operationID: activeOperationID) }
     }
@@ -656,18 +833,23 @@ struct LibraryView: View {
     }
 
     private func cancelRecoveryWork(reason: String = "Operation cancelled because the selected iPhone changed.") {
+        guard !recoveryCancellationPending else { return }
         let operationID = activeOperationID ?? recovery?.recovery.operationID
+        if activeAction == .open, let operationID { cancelledOpenOperations.insert(operationID) }
         let hadActiveWork = recoveryPending || activeOperationID != nil
         let cancelledDeviceID = deviceModel.selectedDeviceID
         let cancelledDevice = operationDevice ?? deviceModel.selectedDevice
-        let pendingTask = recoveryTask
-        recoveryTaskID = nil
-        pendingTask?.cancel()
+        let cancellingOpen = activeAction == .open
+        let pendingTask = cancellingOpen ? openTask : recoveryTask
+        let originalResult = container.lastOperation?.operationID == operationID ? container.lastOperation : nil
+        let projectID = operationRequest?.project.id ?? runningProjectID ?? (originalResult?.operationID == operationID ? originalResult?.projectID : nil)
+        let inventoryRequestID = inventoryRefreshFlow.requestID
+        if hadActiveWork { recoveryTaskID = nil }
+        if !cancellingOpen { pendingTask?.cancel() }
         recoveryTask = nil
-        recoveryPending = false
-        runningProjectID = nil
-        activeOperationID = nil
-        activeAction = nil
+        recoveryPending = hadActiveWork && operationID != nil
+        if !recoveryPending { runningProjectID = nil }
+        if !cancellingOpen { activeOperationID = nil; activeAction = nil }
         operationRequest = nil
         operationKind = nil
         operationDevice = nil
@@ -676,16 +858,40 @@ struct LibraryView: View {
         confirmationApp = nil
         showRecoveryReview = false
         if hadActiveWork {
+            activityOperationID = operationID
             currentStage = .cancelled
             stageMessage = reason
         }
         if hadActiveWork, let operationID {
+            let cancellationID = UUID()
+            recoveryTaskID = cancellationID
+            recoveryCancellationPending = true
             Task {
+                defer {
+                    if recoveryTaskID == cancellationID {
+                        recoveryCancellationPending = false
+                        recoveryPending = false
+                        runningProjectID = nil
+                        recoveryTask = nil
+                        recoveryTaskID = nil
+                    }
+                }
                 await container.coordinator.cancel(operationID: operationID)
                 await pendingTask?.value
-                guard deviceModel.selectedDeviceID == cancelledDeviceID,
+                let cancelledResult = OperationResult(operationID: operationID, stage: .cancelled,
+                    message: reason, completedAt: .now, failureLogPath: nil, projectID: projectID)
+                let result = cancellingOpen ? nil : await RetryResultFinalization.finalize(cancelledResult, store: container.store, replacing: originalResult)
+                guard recoveryTaskID == cancellationID, activeOperationID == nil else { return }
+                if let result {
+                    container.record(result)
+                    currentStage = result.stage
+                    stageMessage = result.message
+                }
+                guard recoveryTaskID == cancellationID, inventoryRefreshFlow.requestID == inventoryRequestID, deviceModel.selectedDeviceID == cancelledDeviceID,
                       let device = cancelledDevice, device.id == cancelledDeviceID else { return }
-                inventory = await container.installedAppsObservation(on: device)
+                let observation = await container.installedAppsObservation(on: device)
+                guard recoveryTaskID == cancellationID, inventoryRefreshFlow.requestID == inventoryRequestID, deviceModel.selectedDeviceID == cancelledDeviceID else { return }
+                inventory = observation
             }
         }
     }
@@ -719,53 +925,93 @@ struct LibraryView: View {
                     recoveryTaskID = nil
                 }
             }
-            guard !Task.isCancelled, deviceModel.selectedDeviceID == currentDeviceID else { return }
+            guard !Task.isCancelled, recoveryTaskID == taskID, deviceModel.selectedDeviceID == currentDeviceID else { return }
             do {
                 _ = try await container.coordinator.confirmRemoval(operationID: operationID, currentDeviceID: currentDeviceID, bundleID: selectedRecoveryBundleID, confirmed: true)
-                guard !Task.isCancelled, deviceModel.selectedDeviceID == currentDeviceID else { return }
+                guard !Task.isCancelled, recoveryTaskID == taskID, deviceModel.selectedDeviceID == currentDeviceID else { return }
                 guard let request = operationRequest, let operationKind, let device = operationDevice,
                       device.id == currentDeviceID, deviceModel.selectedDeviceID == currentDeviceID else { return }
                 if let selectedDevice = deviceModel.selectedDevice, selectedDevice.id == currentDeviceID {
-                    inventory = await container.installedAppsObservation(on: selectedDevice)
+                    let observation = await container.installedAppsObservation(on: selectedDevice)
+                    guard !Task.isCancelled, recoveryTaskID == taskID, deviceModel.selectedDeviceID == currentDeviceID else { return }
+                    inventory = observation
                 }
-                guard !Task.isCancelled, deviceModel.selectedDeviceID == currentDeviceID else { return }
+                guard !Task.isCancelled, recoveryTaskID == taskID, deviceModel.selectedDeviceID == currentDeviceID else { return }
                 self.recovery = nil
                 self.selectedRecoveryBundleID = nil
+                recoveryPending = false
+                currentStage = .validating
+                stageMessage = "Retrying installation…"
                 runningProjectID = request.project.id
                 activeOperationID = operationID
+                activityOperationID = operationID
                 activeAction = operationKind == .renewAndInstall ? .renew : .build
                 retryStarted = true
+                var markerSaved = false
+                let originalResult = container.lastOperation
                 do {
+                    let pendingResult = OperationResult(operationID: operationID, stage: .validating,
+                        message: "Retrying installation…", completedAt: .now, failureLogPath: nil, projectID: request.project.id)
+                    do {
+                        _ = try await container.store.update { snapshot in
+                            guard snapshot.lastOperation == nil || RetryResultFinalization.matchesOriginalFailure(snapshot.lastOperation, original: originalResult, operationID: operationID) else {
+                                throw OperationError.persistenceFailed("The operation state changed before retrying.")
+                            }
+                            snapshot.lastOperation = pendingResult
+                        }
+                    }
+                    catch { throw OperationError.persistenceFailed("Could not save the retry state.") }
+                    markerSaved = true
+                    guard !Task.isCancelled, recoveryTaskID == taskID, activeOperationID == operationID, deviceModel.selectedDeviceID == currentDeviceID else { return }
+                    container.record(pendingResult)
                     let outcome = try await container.coordinator.retryInstallation(request, operationID: operationID,
                         operationKind: operationKind, device: device) { stage, message in
-                            await MainActor.run { currentStage = stage; stageMessage = message }
+                            await MainActor.run { if activeOperationID == operationID { currentStage = stage; stageMessage = message } }
                         }
-                    guard !Task.isCancelled, deviceModel.selectedDeviceID == currentDeviceID else { return }
+                    guard !Task.isCancelled, recoveryTaskID == taskID, activeOperationID == operationID, deviceModel.selectedDeviceID == currentDeviceID else { return }
                     container.record(outcome.result)
                     operationRequest = nil; self.operationKind = nil; operationDevice = nil
-                    await projectModel.load(); await container.refreshOperation(); await refreshInstalledApps()
+                    await projectModel.load()
+                    guard !Task.isCancelled, recoveryTaskID == taskID, activeOperationID == operationID, deviceModel.selectedDeviceID == currentDeviceID else { return }
+                    await refreshInstalledApps()
                 } catch is CancellationError {
-                    await container.refreshOperation()
-                    guard recoveryTaskID == taskID, deviceModel.selectedDeviceID == currentDeviceID else { return }
-                    currentStage = .cancelled
-                    stageMessage = "Operation cancelled; no later stage was started."
+                    guard recoveryTaskID == taskID, activeOperationID == operationID, deviceModel.selectedDeviceID == currentDeviceID else { return }
+                    let cancelledResult = OperationResult(operationID: operationID, stage: .cancelled,
+                        message: "Operation cancelled; no later stage was started.", completedAt: .now, failureLogPath: nil, projectID: request.project.id)
+                    let result = await RetryResultFinalization.finalize(cancelledResult, store: container.store, replacing: originalResult)
+                    guard recoveryTaskID == taskID, activeOperationID == operationID, deviceModel.selectedDeviceID == currentDeviceID else { return }
+                    if let result {
+                        container.record(result)
+                        currentStage = result.stage
+                        stageMessage = result.message
+                    }
                     operationRequest = nil; self.operationKind = nil; operationDevice = nil
                 } catch {
-                    await container.refreshOperation()
-                    guard !Task.isCancelled, deviceModel.selectedDeviceID == currentDeviceID else { return }
+                    let snapshot = try? await container.store.load()
+                    guard !Task.isCancelled, recoveryTaskID == taskID, activeOperationID == operationID, deviceModel.selectedDeviceID == currentDeviceID else { return }
+                    let retryResult = markerSaved ? snapshot?.lastOperation.flatMap { $0.operationID == operationID && $0.stage != .validating ? $0 : nil } : nil
+                    let failedResult = retryResult ?? OperationResult(operationID: operationID, stage: .failed,
+                        message: (error as? OperationError)?.userMessage ?? "AppShelf could not complete the operation.", completedAt: .now, failureLogPath: nil, projectID: request.project.id)
+                    let persistedResult: OperationResult?
+                    if let retryResult { persistedResult = retryResult }
+                    else if markerSaved { persistedResult = await RetryResultFinalization.finalize(failedResult, store: container.store) }
+                    else { persistedResult = failedResult }
+                    guard !Task.isCancelled, recoveryTaskID == taskID, activeOperationID == operationID, deviceModel.selectedDeviceID == currentDeviceID else { return }
+                    container.record(persistedResult ?? failedResult)
                     currentStage = .failed
                     let opError = error as? OperationError
-                    stageMessage = opError?.userMessage ?? "AppShelf could not complete the operation."
+                    stageMessage = (persistedResult ?? failedResult).message
                     operationRequest = nil; self.operationKind = nil; operationDevice = nil
                     alertState = AppShelfAlert(title: "Operation failed", message: stageMessage,
                         nextStep: opError?.nextStep ?? "Review the activity details and try again.",
-                        logPath: container.lastOperation?.failureLogPath)
+                        logPath: persistedResult?.failureLogPath)
                 }
             } catch {
-                await container.refreshOperation()
-                guard !Task.isCancelled, deviceModel.selectedDeviceID == currentDeviceID else { return }
+                guard !Task.isCancelled, recoveryTaskID == taskID, deviceModel.selectedDeviceID == currentDeviceID else { return }
                 if let recoveryDevice = operationDevice, recoveryDevice.id == currentDeviceID {
-                    inventory = await container.installedAppsObservation(on: recoveryDevice, refreshFailed: true)
+                    let observation = await container.installedAppsObservation(on: recoveryDevice, refreshFailed: true)
+                    guard !Task.isCancelled, recoveryTaskID == taskID, deviceModel.selectedDeviceID == currentDeviceID else { return }
+                    inventory = observation
                 }
                 self.recovery = nil; self.selectedRecoveryBundleID = nil
                 let recoveryFailure = error as? InstalledAppRecoveryFailure
@@ -799,7 +1045,7 @@ struct LibraryView: View {
                         device: operationDevice.flatMap { $0.id == currentDeviceID ? $0 : nil },
                         error: logError)
                 )
-                guard !Task.isCancelled, deviceModel.selectedDeviceID == currentDeviceID else { return }
+                guard !Task.isCancelled, recoveryTaskID == taskID, deviceModel.selectedDeviceID == currentDeviceID else { return }
                 alertState = AppShelfAlert(title: title,
                     message: message,
                     nextStep: "Refresh installed apps to confirm whether the app is still present.",

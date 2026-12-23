@@ -8,6 +8,7 @@ enum FailureOperationKind: String, Sendable {
     case installedAppsRefresh
     case recoveryRemoval
     case recoveryVerification
+    case open
 }
 
 enum FailureErrorCategory: String, Sendable {

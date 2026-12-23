@@ -179,6 +179,24 @@ final class ProjectUpdateCheckTests: XCTestCase {
         XCTAssertEqual(identifier, "org.example.newer")
     }
 
+    func testDeviceSelectionPreservesHeldProjectIdentityCheck() async throws {
+        let (model, store, project, root, inspector) = try await makeModel(inspection: inspection(bundleID: "org.example.current"))
+        defer { try? FileManager.default.removeItem(at: root) }
+        await inspector.holdNextInspection()
+        let pending = Task { await model.checkForUpdates(project) }
+        await inspector.waitForHeldInspection()
+        let device = DeviceSelection(id: "phone", name: "iPhone", platform: "iOS", pairingState: "paired")
+        await model.setSelectedDevice(device)
+        await inspector.releaseHeldInspection(with: inspection(bundleID: "org.example.current"))
+        let result = await pending.value
+
+        XCTAssertEqual(result.state, .updated(bundleIdentifier: "org.example.current"))
+        let identifier = await model.bundleIdentifier(for: project)
+        XCTAssertEqual(identifier, "org.example.current")
+        let saved = try await store.load()
+        XCTAssertEqual(saved.selectedDevice?.id, device.id)
+    }
+
     func testSelectionCommitInvalidatesHeldUpdateResult() async throws {
         let (model, _, project, root, inspector) = try await makeModel(inspection: inspection(bundleID: "org.example.old"))
         defer { try? FileManager.default.removeItem(at: root) }

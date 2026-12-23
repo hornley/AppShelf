@@ -63,8 +63,7 @@ final class AppContainer: ObservableObject {
 
     /// Writes local redacted details for UI failures that occur outside a build operation.
     func saveDiagnosticLog(stage: OperationStage, message: String, detail: String?, commandOutput: CommandOutput? = nil,
-                           context: FailureLogContext) async -> String? {
-        let operationID = UUID()
+                           context: FailureLogContext, operationID: UUID = UUID()) async -> String? {
         let logStore = failureLogStore
         return await Task.detached(priority: .utility) {
             return try? logStore.save(operationID: operationID, stage: stage,

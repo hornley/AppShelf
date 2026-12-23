@@ -31,7 +31,7 @@ struct DevicePickerView: View {
             if let device = viewModel.selectedDevice {
                 HStack(spacing: 8) {
                     Image(systemName: device.lastObservation?.connectionState == .connected ? "iphone.gen3" : "iphone.gen3.slash")
-                        .accessibilityLabel(connectionAccessibilityLabel(for: device.lastObservation?.connectionState))
+                        .accessibilityHidden(true)
                         .foregroundStyle(device.lastObservation?.connectionState == .connected ? Color.primary : Color.secondary)
                     Text(device.name)
                     if let transportSymbol = transportSymbol(for: device.lastObservation?.transport) {
@@ -39,10 +39,12 @@ struct DevicePickerView: View {
                             .accessibilityLabel(transportLabel(for: device.lastObservation?.transport))
                     }
                 }
+                Text(connectionAccessibilityLabel(for: device.lastObservation?.connectionState))
+                    .foregroundStyle(.secondary)
                 if let observation = device.lastObservation {
                     let observedDate = observation.observedAt.formatted(.dateTime.month(.abbreviated).day().year())
                     let observedTime = formattedObservationTime(observation.observedAt)
-                    Text("\(observedDate) - \(observedTime)")
+                    Text("Last observed \(observedDate) - \(observedTime)")
                         .accessibilityLabel("Last observed \(observedDate) - \(observedTime)")
                         .foregroundStyle(.secondary)
                 }

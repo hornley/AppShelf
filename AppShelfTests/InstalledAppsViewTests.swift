@@ -192,6 +192,36 @@ final class InstalledAppsViewTests: XCTestCase {
         XCTAssertEqual(InstalledAppsView.visibleApps([app, duplicate, outside]), [app, outside])
     }
 
+    @MainActor
+    func testDisconnectedDeviceLabelsInventoryAndConnectionObservationsSeparately() {
+        let observedAt = Date(timeIntervalSince1970: 1_000)
+        let observation = InstalledAppsObservation(deviceID: selectedDeviceID, apps: [app], observedAt: observedAt,
+                                                   freshness: .current, refreshFailed: false)
+        let device = DeviceSelection(id: selectedDeviceID, name: "Fixture iPhone", platform: "iOS", pairingState: "paired",
+                                     lastObservation: DeviceObservation(observedAt: observedAt, connectionState: .disconnected,
+                                                                        transport: "usb"))
+
+        XCTAssertEqual(InstalledAppsView.inventoryLabel(observation, device: device, now: observedAt),
+                       "Current inventory · connection last observed disconnected")
+        XCTAssertEqual(InstalledAppsView.inventoryLabel(observation, device: device, now: observedAt.addingTimeInterval(120)),
+                       "Last observed · stale · connection last observed disconnected")
+    }
+
+    @MainActor
+    func testConnectedDeviceInventoryLabelAgesAtCurrentWindowBoundary() {
+        let observedAt = Date(timeIntervalSince1970: 1_000)
+        let observation = InstalledAppsObservation(deviceID: selectedDeviceID, apps: [app], observedAt: observedAt,
+                                                   freshness: .current, refreshFailed: false)
+        let device = DeviceSelection(id: selectedDeviceID, name: "Fixture iPhone", platform: "iOS", pairingState: "paired",
+                                     lastObservation: DeviceObservation(observedAt: observedAt, connectionState: .connected,
+                                                                        transport: "usb"))
+
+        XCTAssertEqual(InstalledAppsView.inventoryLabel(observation, device: device, now: observedAt.addingTimeInterval(119)),
+                       "Current")
+        XCTAssertEqual(InstalledAppsView.inventoryLabel(observation, device: device, now: observedAt.addingTimeInterval(120)),
+                       "Last observed · stale")
+    }
+
     func testManagedAppSelectionResolvesProjectInLibraryOrder() {
         let firstID = UUID()
         let secondID = UUID()
@@ -264,9 +294,167 @@ final class InstalledAppsViewTests: XCTestCase {
         XCTAssertNil(state.matchingProjectID(for: app.bundleID, projects: [project]))
     }
 
+    func testInventoryAndRoutingUseOnlyCurrentInspectedIdentity() {
+        var project = makeProject(name: "Fixture")
+        project.lastInstallation = InstallationProvenance(deviceID: selectedDeviceID, bundleID: app.bundleID,
+            artifactSHA256: "digest", embeddedProfileExpiry: nil, installedAt: .now, lastObservedAt: .now)
+        let observation = InstalledAppsObservation(deviceID: selectedDeviceID, apps: [app], observedAt: .now,
+                                                   freshness: .current, refreshFailed: false)
+        var state = LibrarySelectionState()
+        state.selectApp(app.bundleID, projects: [project])
+        state.receiveInspectedIdentities([:], projects: [project])
+        XCTAssertEqual(observation.status(for: state.inspectedIdentities[project.id], selectedDeviceID: selectedDeviceID), .unknown)
+        XCTAssertNil(state.selectedProjectID)
+
+        state.receiveInspectedIdentities([project.id: app.bundleID], projects: [project])
+        XCTAssertEqual(observation.status(for: state.inspectedIdentities[project.id], selectedDeviceID: selectedDeviceID), .installedObserved)
+        XCTAssertEqual(state.selectedProjectID, project.id)
+
+        state.receiveInspectedIdentities([:], projects: [project])
+        XCTAssertEqual(observation.status(for: state.inspectedIdentities[project.id], selectedDeviceID: selectedDeviceID), .unknown)
+        XCTAssertNil(state.selectedProjectID)
+    }
+
+    func testOpenCancellationPersistsWithoutReplacingNewerOperation() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appendingPathComponent("library.json")
+        let store = ProjectLibraryStore(fileURL: file)
+        let original = OperationResult(operationID: UUID(), stage: .completed, message: "Previous", completedAt: .now, failureLogPath: nil)
+        let cancelled = OperationResult(operationID: UUID(), stage: .cancelled, message: "Opening outside.app was cancelled.", completedAt: .now, failureLogPath: nil)
+        try await store.save(LibrarySnapshot(lastOperation: original))
+        let baseline = try await store.load().lastOperation
+
+        let result = try await OpenResultFinalization.finalize(cancelled, store: store, replacing: baseline)
+        let reloaded = try await ProjectLibraryStore(fileURL: file).load().lastOperation
+        XCTAssertEqual(result?.operationID, cancelled.operationID)
+        XCTAssertEqual(reloaded?.stage, .cancelled)
+        XCTAssertEqual(reloaded?.message, cancelled.message)
+        XCTAssertNil(reloaded?.projectID)
+
+        let newer = OperationResult(operationID: UUID(), stage: .completed, message: "Newer", completedAt: .now, failureLogPath: nil)
+        try await store.save(LibrarySnapshot(lastOperation: newer))
+        let staleResult = try await OpenResultFinalization.finalize(cancelled, store: store, replacing: baseline)
+        let preserved = try await store.load().lastOperation
+        XCTAssertNil(staleResult)
+        XCTAssertEqual(preserved?.operationID, newer.operationID)
+    }
+
+    func testProjectOpenCancellationKeepsProjectIdentity() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = ProjectLibraryStore(fileURL: directory.appendingPathComponent("library.json"))
+        let original = OperationResult(operationID: UUID(), stage: .failed, message: "Previous", completedAt: .now, failureLogPath: nil)
+        try await store.save(LibrarySnapshot(lastOperation: original))
+        let baseline = try await store.load().lastOperation
+        let projectID = UUID()
+        let cancelled = OperationResult(operationID: UUID(), stage: .cancelled, message: "Cancelled", completedAt: .now, failureLogPath: nil, projectID: projectID)
+        _ = try await OpenResultFinalization.finalize(cancelled, store: store, replacing: baseline)
+        let saved = try await store.load().lastOperation
+        XCTAssertEqual(saved?.operationID, cancelled.operationID)
+        XCTAssertEqual(saved?.projectID, projectID)
+    }
+
+    func testRetryFinalizationReplacesOnlyItsPendingResult() {
+        let operationID = UUID()
+        let pending = OperationResult(operationID: operationID, stage: .validating, message: "Retrying installation…", completedAt: .now, failureLogPath: nil)
+        let cancelled = OperationResult(operationID: operationID, stage: .cancelled, message: "Cancelled", completedAt: .now, failureLogPath: nil)
+        let newer = OperationResult(operationID: UUID(), stage: .completed, message: "Done", completedAt: .now, failureLogPath: nil)
+        let failed = OperationResult(operationID: operationID, stage: .failed, message: "Failed", completedAt: .now, failureLogPath: nil)
+
+        XCTAssertEqual(RetryResultFinalization.replacingPending(pending, with: cancelled)?.stage, .cancelled)
+        XCTAssertEqual(RetryResultFinalization.replacingPending(newer, with: cancelled)?.operationID, newer.operationID)
+        XCTAssertEqual(RetryResultFinalization.replacingPending(failed, with: cancelled)?.stage, .failed)
+    }
+
+    func testPreMarkerCancellationPersistsAndKeepsProjectIdentity() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appendingPathComponent("library.json")
+        let store = ProjectLibraryStore(fileURL: file)
+        let operationID = UUID()
+        let projectID = UUID()
+        let original = OperationResult(operationID: operationID, stage: .failed, message: "Install failed",
+                                       completedAt: Date(timeIntervalSince1970: 1_000.75), failureLogPath: nil, projectID: projectID)
+        let cancelled = OperationResult(operationID: operationID, stage: .cancelled, message: "Cancelled",
+                                        completedAt: .now, failureLogPath: nil, projectID: projectID)
+        try await store.save(LibrarySnapshot(lastOperation: original))
+
+        let result = await RetryResultFinalization.finalize(cancelled, store: store, replacing: original)
+        let reloaded = try await ProjectLibraryStore(fileURL: file).load().lastOperation
+
+        XCTAssertEqual(result?.stage, .cancelled)
+        XCTAssertEqual(reloaded?.stage, .cancelled)
+        XCTAssertEqual(reloaded?.operationID, operationID)
+        XCTAssertEqual(reloaded?.projectID, projectID)
+    }
+
+    func testPreMarkerCancellationPreservesNewerTerminalResults() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appendingPathComponent("library.json")
+        let store = ProjectLibraryStore(fileURL: file)
+        let operationID = UUID()
+        let projectID = UUID()
+        let original = OperationResult(operationID: operationID, stage: .failed, message: "Original failure",
+                                       completedAt: Date(timeIntervalSince1970: 1_000), failureLogPath: nil, projectID: projectID)
+        let cancelled = OperationResult(operationID: operationID, stage: .cancelled, message: "Cancelled",
+                                        completedAt: .now, failureLogPath: nil, projectID: projectID)
+        let newer = [
+            OperationResult(operationID: UUID(), stage: .completed, message: "Other operation", completedAt: .now, failureLogPath: nil, projectID: UUID()),
+            OperationResult(operationID: operationID, stage: .failed, message: "New failure", completedAt: .now, failureLogPath: nil, projectID: projectID)
+        ]
+        for terminal in newer {
+            try await store.save(LibrarySnapshot(lastOperation: terminal))
+            _ = await RetryResultFinalization.finalize(cancelled, store: store, replacing: original)
+            let reloaded = try await ProjectLibraryStore(fileURL: file).load().lastOperation
+            XCTAssertEqual(reloaded?.operationID, terminal.operationID)
+            XCTAssertEqual(reloaded?.stage, terminal.stage)
+            XCTAssertEqual(reloaded?.message, terminal.message)
+            XCTAssertEqual(reloaded?.projectID, terminal.projectID)
+        }
+    }
+
+    func testRetryFinalizationReloadsMatchingTerminalResultAfterWriteFailure() async {
+        let operationID = UUID()
+        let pending = OperationResult(operationID: operationID, stage: .validating, message: "Retrying installation…", completedAt: .now, failureLogPath: nil)
+        let cancelled = OperationResult(operationID: operationID, stage: .cancelled, message: "Cancelled", completedAt: .now, failureLogPath: nil)
+        let newer = OperationResult(operationID: UUID(), stage: .completed, message: "Done", completedAt: .now, failureLogPath: nil)
+
+        let matching = await RetryResultFinalization.finalize(cancelled, store: FailingUpdateStore(result: cancelled))
+        let stillPending = await RetryResultFinalization.finalize(cancelled, store: FailingUpdateStore(result: pending))
+        let newerResult = await RetryResultFinalization.finalize(cancelled, store: FailingUpdateStore(result: newer))
+        XCTAssertEqual(matching?.stage, .cancelled)
+        XCTAssertEqual(stillPending?.stage, .failed)
+        XCTAssertTrue(stillPending?.message.contains("interrupted") == true)
+        XCTAssertNil(newerResult)
+        let unreadable = await RetryResultFinalization.finalize(cancelled, store: UnreadableStore())
+        XCTAssertEqual(unreadable?.stage, .failed)
+        XCTAssertTrue(unreadable?.message.contains("interrupted") == true)
+        XCTAssertEqual(RetryResultFinalization.terminal(pending, operationID: operationID)?.stage, .failed)
+    }
+
     private func makeProject(name: String) -> TrustedProject {
         TrustedProject(name: name, kind: .xcodeProject,
                        bookmark: ProjectBookmark(data: Data(), displayPath: "/\(name).xcodeproj", isStale: false),
                        buildSettings: ProjectBuildSettings(scheme: "App", configuration: "Debug"))
+    }
+}
+
+private struct FailingUpdateStore: LibraryStore {
+    let result: OperationResult
+
+    func load() async throws -> LibrarySnapshot { LibrarySnapshot(lastOperation: result) }
+    func save(_ snapshot: LibrarySnapshot) async throws { throw CocoaError(.fileWriteNoPermission) }
+    func update(_ mutation: @Sendable (inout LibrarySnapshot) throws -> Void) async throws -> LibrarySnapshot {
+        throw CocoaError(.fileWriteNoPermission)
+    }
+}
+
+private struct UnreadableStore: LibraryStore {
+    func load() async throws -> LibrarySnapshot { throw CocoaError(.fileReadNoPermission) }
+    func save(_ snapshot: LibrarySnapshot) async throws { throw CocoaError(.fileWriteNoPermission) }
+    func update(_ mutation: @Sendable (inout LibrarySnapshot) throws -> Void) async throws -> LibrarySnapshot {
+        throw CocoaError(.fileWriteNoPermission)
     }
 }
