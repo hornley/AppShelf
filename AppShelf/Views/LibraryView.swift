@@ -623,12 +623,16 @@ struct LibraryView: View {
         let operationID = UUID(); activeOperationID = operationID; activityOperationID = operationID
         Task {
             defer { cancelledOpenOperations.remove(operationID); if activeOperationID == operationID { runningProjectID = nil; activeOperationID = nil; activeAction = nil } }
+            var originalResult: OperationResult?
             do {
                 if action == .open {
                     currentStage = .validating; stageMessage = "Checking the selected iPhone and last AppShelf installation…"
+                    originalResult = try await container.store.load().lastOperation
+                    guard activeOperationID == operationID else { return }
+                    if cancelledOpenOperations.contains(operationID) { throw CancellationError() }
                     try await container.coordinator.open(project: project, operationID: operationID, device: device) { stage, message in await MainActor.run { if activeOperationID == operationID { currentStage = stage; stageMessage = message } } }
                     guard activeOperationID == operationID else { return }
-                    guard !cancelledOpenOperations.contains(operationID) else { currentStage = .cancelled; stageMessage = "Operation cancelled; no later stage was started."; return }
+                    if cancelledOpenOperations.contains(operationID) { throw CancellationError() }
                     currentStage = .completed; stageMessage = "Opened \(project.name)."
                     container.record(OperationResult(operationID: operationID, stage: .completed, message: stageMessage, completedAt: .now, failureLogPath: nil, projectID: project.id))
                 } else {
@@ -648,10 +652,26 @@ struct LibraryView: View {
             } catch is CancellationError {
                 guard activeOperationID == operationID else { return }
                 currentStage = .cancelled; stageMessage = "Operation cancelled; no later stage was started."
-                let saved = try? await container.store.load().lastOperation
-                guard activeOperationID == operationID else { return }
-                if let saved, saved.operationID == operationID, saved.stage == .cancelled { container.record(saved) }
-                else { container.record(OperationResult(operationID: operationID, stage: .cancelled, message: stageMessage, completedAt: .now, failureLogPath: nil, projectID: project.id)) }
+                let cancelledResult = OperationResult(operationID: operationID, stage: .cancelled, message: stageMessage,
+                    completedAt: .now, failureLogPath: nil, projectID: project.id)
+                if action != .open {
+                    let saved = try? await container.store.load().lastOperation
+                    guard activeOperationID == operationID else { return }
+                    if let saved, saved.operationID == operationID, saved.stage == .cancelled { container.record(saved) }
+                    else { container.record(cancelledResult) }
+                    return
+                }
+                do {
+                    let saved = try await OpenResultFinalization.finalize(cancelledResult, store: container.store, replacing: originalResult)
+                    guard activeOperationID == operationID else { return }
+                    if let saved { container.record(saved) }
+                } catch {
+                    let snapshot = try? await container.store.load()
+                    guard activeOperationID == operationID else { return }
+                    if snapshot == nil || OpenResultFinalization.matches(snapshot?.lastOperation, original: originalResult) || snapshot?.lastOperation?.operationID == operationID {
+                        container.record(cancelledResult)
+                    }
+                }
             } catch {
                 if action == .open {
                     guard activeOperationID == operationID else { return }
