@@ -154,11 +154,11 @@ struct InstalledAppsView: View {
 
     static func inventoryLabel(_ observation: InstalledAppsObservation, device: DeviceSelection, now: Date) -> String {
         let current = observation.refreshed(at: now)
-        guard device.lastObservation?.connectionState == .disconnected else { return current.label }
+        guard device.lastObservation?.connectionState == .unavailable else { return current.label }
         switch current.freshness {
-        case .current: return "Current inventory · connection last observed disconnected"
-        case .stale: return "Last observed · stale · connection last observed disconnected"
-        case .unknown: return "Unknown inventory · connection last observed disconnected"
+        case .current: return "Current inventory · connection last observed unavailable"
+        case .stale: return "Last observed · stale · connection last observed unavailable"
+        case .unknown: return "Unknown inventory · connection last observed unavailable"
         }
     }
 }

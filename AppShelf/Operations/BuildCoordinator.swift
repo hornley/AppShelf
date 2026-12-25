@@ -208,6 +208,7 @@ actor BuildCoordinator: BuildInstalling {
         var stage: OperationStage = .validating
         var failedCommandSummary: FailureCommandSummary?
         var productDirectoryPath: String?
+        var pendingProvenance: InstallationProvenance?
         do {
             guard request.destinationDeviceID == device.id else { throw OperationError.deviceUnavailable }
             let snapshot = try await library.load()
@@ -263,7 +264,13 @@ actor BuildCoordinator: BuildInstalling {
             try checkCancelled(request.operationID)
             stage = .installing; await progress(stage, "Installing in place…")
             try checkCancelled(request.operationID)
-            do { try await deviceService.install(appURL: artifact.appURL, deviceID: device.id) }
+            do {
+                try await deviceService.install(appURL: artifact.appURL, deviceID: device.id)
+                let installedAt = Date()
+                pendingProvenance = InstallationProvenance(deviceID: device.id, bundleID: artifact.bundleID,
+                    artifactSHA256: artifact.sha256, embeddedProfileExpiry: artifact.embeddedProfileExpiry,
+                    installedAt: installedAt, lastObservedAt: installedAt)
+            }
             catch let failure as DeviceServiceCommandFailure { throw failure.asOperationError(category: .install) }
             catch { throw OperationError.installFailed(error.localizedDescription) }
             try checkCancelled(request.operationID)
@@ -272,8 +279,10 @@ actor BuildCoordinator: BuildInstalling {
             do { apps = try await deviceService.listApps(deviceID: device.id) }
             catch let failure as DeviceServiceCommandFailure { throw failure.asOperationError(category: .inventory) }
             catch { throw OperationError.inventoryFailed(error.localizedDescription) }
+            let isInstalled = apps.contains { $0.bundleID == artifact.bundleID }
+            if isInstalled { pendingProvenance?.lastObservedAt = Date() } else { pendingProvenance = nil }
             try checkCancelled(request.operationID)
-            guard apps.contains(where: { $0.bundleID == artifact.bundleID }) else { throw OperationError.identityMismatch }
+            guard isInstalled else { throw OperationError.identityMismatch }
             stage = .launching; await progress(stage, "Opening app…")
             try checkCancelled(request.operationID)
             do { try await deviceService.launch(bundleID: artifact.bundleID, deviceID: device.id) }
@@ -281,9 +290,7 @@ actor BuildCoordinator: BuildInstalling {
             catch { throw OperationError.launchFailed(error.localizedDescription) }
             try checkCancelled(request.operationID)
             let now = Date()
-            let provenance = InstallationProvenance(deviceID: device.id, bundleID: artifact.bundleID,
-                artifactSHA256: artifact.sha256, embeddedProfileExpiry: artifact.embeddedProfileExpiry,
-                installedAt: now, lastObservedAt: now)
+            guard let provenance = pendingProvenance else { throw OperationError.identityMismatch }
             let result = OperationResult(operationID: request.operationID, stage: .completed,
                 message: successMessage(previous: project.lastInstallation?.embeddedProfileExpiry, current: artifact.embeddedProfileExpiry),
                 completedAt: now, failureLogPath: nil, projectID: project.id)
@@ -299,7 +306,7 @@ actor BuildCoordinator: BuildInstalling {
             let finalStage: OperationStage = isCancelled ? .cancelled : .failed
             if isCancelled { recoveries.removeValue(forKey: request.operationID) }
             let operationError = error as? OperationError
-            let message = isCancelled ? "Operation cancelled; no later stage was started." :
+            let message = isCancelled ? cancelledMessage(hasInstalledProvenance: pendingProvenance != nil) :
                 (operationError?.userMessage ?? FailureLogStore.redact(error.localizedDescription))
             let detail = operationError?.diagnostic
             let failureKind: FailureOperationKind = operationKind == .renewAndInstall ? .renewAndInstall : .buildAndInstall
@@ -324,8 +331,16 @@ actor BuildCoordinator: BuildInstalling {
             let result = OperationResult(operationID: request.operationID, stage: finalStage, message: message,
                                          completedAt: Date(), failureLogPath: log?.path, projectID: request.project.id)
             var resultPersisted = false
-            do { _ = try await library.update { $0.lastOperation = result }; resultPersisted = true }
-            catch { }
+            let savedProvenance = pendingProvenance
+            do {
+                _ = try await library.update { snapshot in
+                    if let savedProvenance, let index = snapshot.projects.firstIndex(where: { $0.id == request.project.id }) {
+                        snapshot.projects[index].lastInstallation = savedProvenance
+                    }
+                    snapshot.lastOperation = result
+                }
+                resultPersisted = true
+            } catch { }
             await progress(finalStage, message)
             if isCancelled { throw CancellationError() }
             if !isCancelled, log != nil, resultPersisted, !retryingRecovery.contains(request.operationID),
@@ -345,9 +360,15 @@ actor BuildCoordinator: BuildInstalling {
             }
             if self.isCancelled(request.operationID) {
                 recoveries.removeValue(forKey: request.operationID)
+                let savedProvenance = pendingProvenance
                 let cancelledResult = OperationResult(operationID: request.operationID, stage: .cancelled,
-                    message: "Operation cancelled; no later stage was started.", completedAt: Date(), failureLogPath: nil, projectID: request.project.id)
-                _ = try? await library.update { $0.lastOperation = cancelledResult }
+                    message: cancelledMessage(hasInstalledProvenance: pendingProvenance != nil), completedAt: Date(), failureLogPath: nil, projectID: request.project.id)
+                _ = try? await library.update { snapshot in
+                    if let savedProvenance, let index = snapshot.projects.firstIndex(where: { $0.id == request.project.id }) {
+                        snapshot.projects[index].lastInstallation = savedProvenance
+                    }
+                    snapshot.lastOperation = cancelledResult
+                }
                 await progress(.cancelled, cancelledResult.message)
                 throw CancellationError()
             }
@@ -388,7 +409,7 @@ actor BuildCoordinator: BuildInstalling {
         if isCancelled(operationID) { recoveries.removeValue(forKey: operationID); throw CancellationError() }
         guard let selected = devices.first(where: { $0.id == attempt.deviceID }),
               selected.id == currentDeviceID, selected.pairingState == "paired",
-              selected.lastObservation?.connectionState == .connected,
+              selected.lastObservation?.connectionState.allowsDeviceOperations == true,
               selected.lastObservation?.isLocked != true else {
             recoveries.removeValue(forKey: operationID)
             throw InstalledAppRecoveryFailure(stage: .beforeRemoval, underlying: InstalledAppRecoveryError.deviceChanged)
@@ -514,7 +535,11 @@ actor BuildCoordinator: BuildInstalling {
         do { devices = try await deviceService.discoverPairedDevices() }
         catch let failure as DeviceServiceCommandFailure { throw failure.asOperationError(category: .deviceUnavailable) }
         guard let current = devices.first(where: { $0.id == id }), current.pairingState == "paired",
-              current.lastObservation?.connectionState == .connected else { throw OperationError.deviceUnavailable }
+              current.lastObservation?.connectionState.allowsDeviceOperations == true else { throw OperationError.deviceUnavailable }
+    }
+
+    private func cancelledMessage(hasInstalledProvenance: Bool) -> String {
+        hasInstalledProvenance ? "Operation cancelled after the app was installed." : "Operation cancelled; no later stage was started."
     }
 
     private func successMessage(previous: Date?, current: Date?) -> String {

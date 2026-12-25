@@ -2,6 +2,20 @@ import XCTest
 @testable import AppShelf
 
 final class PairedDeviceServiceTests: XCTestCase {
+    func testLaunchModeDetectsHostedTests() {
+        XCTAssertEqual(AppLaunchMode.resolve(environment: [:]), .normal)
+        XCTAssertEqual(AppLaunchMode.resolve(environment: ["XCTestFixture": "1"]), .testHost)
+        XCTAssertEqual(AppShelfEntry.launchMode, .testHost)
+    }
+
+    func testTunnelStatesMapCaseInsensitively() async throws {
+        for (tunnel, expected) in [("CoNnEcTeD", DeviceConnectionState.connected), ("disconnected", .disconnected), ("UNAVAILABLE", .unavailable), ("unknown", .disconnected)] {
+            let service = PairedDeviceService(commandRunner: FixtureCommandRunner(json: envelope(device(platform: "iOS", paired: "paired", tunnel: tunnel))))
+            let devices = try await service.discoverPairedDevices()
+            XCTAssertEqual(devices.first?.lastObservation?.connectionState, expected)
+        }
+    }
+
     func testParsesPairedConnectedIOSAndReportedTransport() async throws {
         let runner = FixtureCommandRunner(json: envelope(device(name: "Fixture iPhone", platform: "iOS", paired: "paired", tunnel: "connected", transport: "localNetwork")))
         let service = PairedDeviceService(commandRunner: runner)

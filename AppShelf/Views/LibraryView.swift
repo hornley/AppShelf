@@ -643,6 +643,9 @@ struct LibraryView: View {
                     await refreshInstalledApps()
                 }
             } catch is CancellationError {
+                if action != .open {
+                    await projectModel.load()
+                }
                 guard activeOperationID == operationID else { return }
                 currentStage = .cancelled; stageMessage = "Operation cancelled; no later stage was started."
                 let cancelledResult = OperationResult(operationID: operationID, stage: .cancelled, message: stageMessage,
@@ -650,8 +653,11 @@ struct LibraryView: View {
                 if action != .open {
                     let saved = try? await container.store.load().lastOperation
                     guard activeOperationID == operationID else { return }
-                    if let saved, saved.operationID == operationID, saved.stage == .cancelled { container.record(saved) }
-                    else { container.record(cancelledResult) }
+                    if let saved, saved.operationID == operationID, saved.stage == .cancelled {
+                        container.record(saved)
+                        currentStage = saved.stage
+                        stageMessage = saved.message
+                    } else { container.record(cancelledResult) }
                     return
                 }
                 await finishOpenCancellation(operationID: operationID, projectID: project.id, message: stageMessage, original: originalResult)
@@ -665,10 +671,10 @@ struct LibraryView: View {
                     await reportOpenFailure(error, operationID: operationID, device: device, projectID: project.id, bundleID: project.lastInstallation?.bundleID, original: originalResult)
                     return
                 }
-                guard activeOperationID == operationID else { return }
                 let savedSnapshot = try? await container.store.load()
-                let savedResult = savedSnapshot?.lastOperation
+                await projectModel.load()
                 guard activeOperationID == operationID else { return }
+                let savedResult = savedSnapshot?.lastOperation
                 let currentResult = savedResult?.operationID == operationID ? savedResult : nil
                 if let currentResult { container.record(currentResult) }
                 currentStage = .failed
@@ -887,6 +893,10 @@ struct LibraryView: View {
                     currentStage = result.stage
                     stageMessage = result.message
                 }
+                if !cancellingOpen {
+                    await projectModel.load()
+                    guard recoveryTaskID == cancellationID, activeOperationID == nil else { return }
+                }
                 guard recoveryTaskID == cancellationID, inventoryRefreshFlow.requestID == inventoryRequestID, deviceModel.selectedDeviceID == cancelledDeviceID,
                       let device = cancelledDevice, device.id == cancelledDeviceID else { return }
                 let observation = await container.installedAppsObservation(on: device)
@@ -976,8 +986,10 @@ struct LibraryView: View {
                     await refreshInstalledApps()
                 } catch is CancellationError {
                     guard recoveryTaskID == taskID, activeOperationID == operationID, deviceModel.selectedDeviceID == currentDeviceID else { return }
+                    let savedCancellation = try? await container.store.load().lastOperation
+                    guard recoveryTaskID == taskID, activeOperationID == operationID, deviceModel.selectedDeviceID == currentDeviceID else { return }
                     let cancelledResult = OperationResult(operationID: operationID, stage: .cancelled,
-                        message: "Operation cancelled; no later stage was started.", completedAt: .now, failureLogPath: nil, projectID: request.project.id)
+                        message: savedCancellation.flatMap { $0.operationID == operationID && $0.stage == .cancelled ? $0.message : nil } ?? "Operation cancelled; no later stage was started.", completedAt: .now, failureLogPath: nil, projectID: request.project.id)
                     let result = await RetryResultFinalization.finalize(cancelledResult, store: container.store, replacing: originalResult)
                     guard recoveryTaskID == taskID, activeOperationID == operationID, deviceModel.selectedDeviceID == currentDeviceID else { return }
                     if let result {
@@ -986,6 +998,7 @@ struct LibraryView: View {
                         stageMessage = result.message
                     }
                     operationRequest = nil; self.operationKind = nil; operationDevice = nil
+                    await projectModel.load()
                 } catch {
                     let snapshot = try? await container.store.load()
                     guard !Task.isCancelled, recoveryTaskID == taskID, activeOperationID == operationID, deviceModel.selectedDeviceID == currentDeviceID else { return }
@@ -998,6 +1011,8 @@ struct LibraryView: View {
                     else { persistedResult = failedResult }
                     guard !Task.isCancelled, recoveryTaskID == taskID, activeOperationID == operationID, deviceModel.selectedDeviceID == currentDeviceID else { return }
                     container.record(persistedResult ?? failedResult)
+                    await projectModel.load()
+                    guard !Task.isCancelled, recoveryTaskID == taskID, activeOperationID == operationID, deviceModel.selectedDeviceID == currentDeviceID else { return }
                     currentStage = .failed
                     let opError = error as? OperationError
                     stageMessage = (persistedResult ?? failedResult).message
