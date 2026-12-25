@@ -66,6 +66,8 @@ enum DeviceConnectionState: String, Codable, Sendable {
     case connected
     case disconnected
     case unavailable
+
+    var allowsDeviceOperations: Bool { self != .unavailable }
 }
 
 struct DeviceSelection: Codable, Identifiable, Sendable {

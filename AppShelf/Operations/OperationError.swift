@@ -116,7 +116,7 @@ enum OperationError: LocalizedError {
         switch category {
         case .projectTrust: "Review the project and trust it before building."
         case .projectUnavailable: "Reconnect the project folder and try again."
-        case .deviceUnavailable: "Reconnect the iPhone, then refresh the device list."
+        case .deviceUnavailable: "Unlock and reconnect the iPhone, then refresh the device list."
         case .deviceLocked: "Unlock the iPhone and try again."
         case .build: "Review the build log and the project’s build settings."
         case .signing: "Review the project’s signing settings in Xcode."

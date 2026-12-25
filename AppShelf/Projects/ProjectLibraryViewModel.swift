@@ -93,7 +93,13 @@ final class ProjectLibraryViewModel: ObservableObject {
     var isAddingProject: Bool { addRequestID != nil }
 
     func load() async {
-        do { snapshot = try await store.load(); projects = snapshot.projects; hasLoaded = true }
+        mutationResponseGeneration += 1
+        let requestGeneration = mutationResponseGeneration
+        do {
+            let latest = try await store.load()
+            hasLoaded = true
+            apply(latest, generation: requestGeneration)
+        }
         catch { recordFailure("AppShelf could not load the project library.", error: error) }
     }
 
@@ -326,8 +332,12 @@ final class ProjectLibraryViewModel: ObservableObject {
         mutationResponseGeneration += 1
         let requestGeneration = mutationResponseGeneration
         let latest = try await store.update { snapshot in try mutation(&snapshot) }
-        guard requestGeneration >= appliedMutationResponseGeneration else { return }
-        appliedMutationResponseGeneration = requestGeneration
+        apply(latest, generation: requestGeneration)
+    }
+
+    private func apply(_ latest: LibrarySnapshot, generation: UInt64) {
+        guard generation >= appliedMutationResponseGeneration else { return }
+        appliedMutationResponseGeneration = generation
         snapshot = latest
         projects = latest.projects
     }

@@ -110,6 +110,7 @@ private actor FakeDevices: DeviceService {
     var discoveryFailureDetail: String?
     var installCommandFailure: DeviceServiceCommandFailure?
     var launchCommandFailure: DeviceServiceCommandFailure?
+    var queryCommandFailure: DeviceServiceCommandFailure?
     var installFailureDetail = "install failed"
     var discoveryGate: AsyncGate?
     var launchGate: AsyncGate?
@@ -125,6 +126,7 @@ private actor FakeDevices: DeviceService {
     func configureDiscoveryFailure(_ detail: String?) { discoveryFailureDetail = detail }
     func configureInstallCommandFailure(_ failure: DeviceServiceCommandFailure?) { installCommandFailure = failure }
     func configureLaunchCommandFailure(_ failure: DeviceServiceCommandFailure?) { launchCommandFailure = failure }
+    func configureQueryCommandFailure(_ failure: DeviceServiceCommandFailure?) { queryCommandFailure = failure }
     func configureInstallFailureDetail(_ detail: String) { installFailureDetail = detail }
     func suspendDiscovery(on gate: AsyncGate) { discoveryGate = gate }
     func suspendLaunch(on gate: AsyncGate) { launchGate = gate }
@@ -147,6 +149,7 @@ private actor FakeDevices: DeviceService {
         if queryIndex == 1, let firstQueryAssertion { firstQueryAssertionPassed = await firstQueryAssertion() }
         if let gate = queryGates.removeValue(forKey: queryIndex) { await gate.suspend() }
         if queryFailures.contains(queryIndex) { throw NSError(domain: "fixture", code: 2) }
+        if let queryCommandFailure { throw queryCommandFailure }
         if queryIndex <= querySequence.count { return querySequence[queryIndex - 1] }
         return apps
     }
@@ -399,6 +402,297 @@ final class BuildCoordinatorTests: XCTestCase {
         let events = await devices.recordedEvents()
         XCTAssertEqual(events.filter { $0.hasPrefix("query:") }.count, 1)
         XCTAssertFalse(events.contains("launch"))
+    }
+
+    func testIdleTunnelAllowsRunAndOpen() async throws {
+        let (coordinator, devices, request, library) = try setup(builder: FakeBuilder(fail: false, hold: false))
+        let idle = DeviceSelection(id: testDevice.id, name: testDevice.name, platform: "iOS", pairingState: "paired",
+            lastObservation: DeviceObservation(observedAt: .now, connectionState: .disconnected, transport: "USB", isLocked: false))
+        await devices.configureDiscoveries([[idle], [idle], [idle]])
+        _ = try await coordinator.run(request, device: idle, progress: { _, _ in })
+        let loaded = try await library.load()
+        let project = try XCTUnwrap(loaded.projects.first)
+        try await coordinator.open(project: project, operationID: UUID(), device: idle, progress: { _, _ in })
+        let counts = await devices.counts()
+        XCTAssertEqual(counts.0, 1)
+        XCTAssertEqual(counts.1, 2)
+    }
+
+    func testIdleUnreachableDeviceStopsBeforeBuilding() async throws {
+        let oldExpiry = Date(timeIntervalSince1970: 1_000_000_000)
+        let builder = FakeBuilder(fail: false, hold: false)
+        let (coordinator, devices, request, library) = try setup(builder: builder, previousExpiry: oldExpiry)
+        let idle = DeviceSelection(id: testDevice.id, name: testDevice.name, platform: "iOS", pairingState: "paired",
+            lastObservation: DeviceObservation(observedAt: .now, connectionState: .disconnected, transport: "Wi-Fi", isLocked: false))
+        await devices.configureDiscoveries([[idle]])
+        await devices.configure(queries: [[]], failing: [1])
+        do { _ = try await coordinator.run(request, device: idle, progress: { _, _ in }); XCTFail("Expected unavailable device") }
+        catch let error as OperationError { XCTAssertEqual(error.category, .deviceUnavailable) }
+        catch { XCTFail("Unexpected error: \(error)") }
+        XCTAssertEqual(builder.buildCount, 0)
+        let counts = await devices.counts()
+        XCTAssertEqual(counts.0, 0); XCTAssertEqual(counts.1, 0)
+        let snapshot = try await library.load()
+        XCTAssertEqual(snapshot.lastOperation?.stage, .failed)
+        XCTAssertEqual(snapshot.projects.first?.lastInstallation?.artifactSHA256, "old")
+        XCTAssertEqual(snapshot.projects.first?.lastInstallation?.embeddedProfileExpiry, oldExpiry)
+    }
+
+    func testIdleReachableDeviceIsContactedBeforeBuilding() async throws {
+        let builder = FakeBuilder(fail: false, hold: false)
+        let (coordinator, devices, request, _) = try setup(builder: builder)
+        let idle = DeviceSelection(id: testDevice.id, name: testDevice.name, platform: "iOS", pairingState: "paired",
+            lastObservation: DeviceObservation(observedAt: .now, connectionState: .disconnected, transport: "Wi-Fi", isLocked: false))
+        await devices.configureDiscoveries([[idle]])
+        _ = try await coordinator.run(request, device: idle, progress: { _, _ in })
+        let events = await devices.recordedEvents()
+        XCTAssertEqual(events, ["discover", "query:\(testDevice.id):1", "discover", "install:\(testDevice.id)", "query:\(testDevice.id):2", "launch"])
+        XCTAssertEqual(builder.buildCount, 1)
+    }
+
+    func testConnectedDeviceIsNotContactedBeforeBuilding() async throws {
+        let builder = FakeBuilder(fail: false, hold: false)
+        let (coordinator, devices, request, _) = try setup(builder: builder)
+        _ = try await coordinator.run(request, device: testDevice, progress: { _, _ in })
+        let events = await devices.recordedEvents()
+        XCTAssertEqual(events, ["discover", "discover", "install:\(testDevice.id)", "query:\(testDevice.id):1", "launch"])
+        XCTAssertEqual(builder.buildCount, 1)
+    }
+
+    func testCancellationWhileContactingIdleDeviceDoesNotBuild() async throws {
+        let commandFailure = DeviceServiceCommandFailure(diagnostic: "CoreDevice could not connect", output: CommandOutput(stdout: "", stderr: "CoreDevice could not connect", terminationStatus: 74), summary: .devicectlDeviceInfoApps, category: .inventory)
+        for mode in 0..<3 {
+            let builder = FakeBuilder(fail: false, hold: false)
+            let (coordinator, devices, request, library) = try setup(builder: builder)
+            let idle = DeviceSelection(id: testDevice.id, name: testDevice.name, platform: "iOS", pairingState: "paired",
+                lastObservation: DeviceObservation(observedAt: .now, connectionState: .disconnected, transport: "Wi-Fi", isLocked: false))
+            let gate = AsyncGate()
+            await devices.configureDiscoveries([[idle]])
+            await devices.configure(queries: [[]], failing: mode == 1 ? [1] : [])
+            if mode == 2 { await devices.configureQueryCommandFailure(commandFailure) }
+            await devices.suspendQuery(1, on: gate)
+            let task = Task { try await coordinator.run(request, device: idle, progress: { _, _ in }) }
+            let entered = await gate.waitUntilEntered()
+            XCTAssertTrue(entered)
+            await coordinator.cancel(operationID: request.operationID)
+            await gate.release()
+            do { _ = try await task.value; XCTFail("Expected cancellation") }
+            catch is CancellationError { }
+            catch { XCTFail("Unexpected error: \(error)") }
+            XCTAssertEqual(builder.buildCount, 0)
+            let counts = await devices.counts()
+            XCTAssertEqual(counts.0, 0); XCTAssertEqual(counts.1, 0)
+            let snapshot = try await library.load()
+            XCTAssertEqual(snapshot.lastOperation?.stage, .cancelled)
+            XCTAssertEqual(snapshot.lastOperation?.message, "Operation cancelled; no later stage was started.")
+            XCTAssertNil(snapshot.lastOperation?.failureLogPath)
+        }
+    }
+
+    func testCancellationDuringDiscoveryDoesNotContactIdleDevice() async throws {
+        let builder = FakeBuilder(fail: false, hold: false)
+        let (coordinator, devices, request, library) = try setup(builder: builder)
+        let idle = DeviceSelection(id: testDevice.id, name: testDevice.name, platform: "iOS", pairingState: "paired",
+            lastObservation: DeviceObservation(observedAt: .now, connectionState: .disconnected, transport: "Wi-Fi", isLocked: false))
+        let gate = AsyncGate()
+        await devices.configureDiscoveries([[idle]])
+        await devices.suspendDiscovery(on: gate)
+        let task = Task { try await coordinator.run(request, device: idle, progress: { _, _ in }) }
+        let entered = await gate.waitUntilEntered()
+        XCTAssertTrue(entered)
+        await coordinator.cancel(operationID: request.operationID)
+        await gate.release()
+        do { _ = try await task.value; XCTFail("Expected cancellation") }
+        catch is CancellationError { }
+        catch { XCTFail("Unexpected error: \(error)") }
+        let events = await devices.recordedEvents()
+        XCTAssertFalse(events.contains { $0.hasPrefix("query:") })
+        XCTAssertEqual(builder.buildCount, 0)
+        let snapshot = try await library.load()
+        XCTAssertEqual(snapshot.lastOperation?.stage, .cancelled)
+        XCTAssertEqual(snapshot.lastOperation?.message, "Operation cancelled; no later stage was started.")
+    }
+
+    func testIdleContactCommandFailureLogsTheFailedCommand() async throws {
+        let builder = FakeBuilder(fail: false, hold: false)
+        let logDirectory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: logDirectory) }
+        let (coordinator, devices, request, library) = try setup(builder: builder, logDirectory: logDirectory)
+        let idle = DeviceSelection(id: testDevice.id, name: testDevice.name, platform: "iOS", pairingState: "paired",
+            lastObservation: DeviceObservation(observedAt: .now, connectionState: .disconnected, transport: "Wi-Fi", isLocked: false))
+        let failure = DeviceServiceCommandFailure(diagnostic: "CoreDevice could not connect", output: CommandOutput(stdout: "", stderr: "CoreDevice could not connect", terminationStatus: 74), summary: .devicectlDeviceInfoApps, category: .inventory)
+        await devices.configureDiscoveries([[idle]])
+        await devices.configureQueryCommandFailure(failure)
+        do { _ = try await coordinator.run(request, device: idle, progress: { _, _ in }); XCTFail("Expected unavailable device") }
+        catch let error as OperationError { XCTAssertEqual(error.category, .deviceUnavailable) }
+        catch { XCTFail("Unexpected error: \(error)") }
+        XCTAssertEqual(builder.buildCount, 0)
+        let snapshot = try await library.load()
+        XCTAssertEqual(snapshot.lastOperation?.message, "The selected iPhone is unavailable.")
+        let path = try XCTUnwrap(snapshot.lastOperation?.failureLogPath)
+        let log = try String(contentsOfFile: path, encoding: .utf8)
+        XCTAssertTrue(log.contains("Stage: validating"))
+        XCTAssertTrue(log.contains("Error category: inventory"))
+        XCTAssertTrue(log.contains("xcrun devicectl device info apps"))
+    }
+
+    func testLaunchFailureAfterInstallRecordsProvenance() async throws {
+        let oldExpiry = Date(timeIntervalSince1970: 1_000_000_000)
+        let (coordinator, devices, request, library) = try setup(builder: FakeBuilder(fail: false, hold: false), previousExpiry: oldExpiry)
+        await devices.configureLaunchCommandFailure(DeviceServiceCommandFailure(diagnostic: "locked", output: nil, summary: .unavailable, category: .launch))
+        do { _ = try await coordinator.run(request, device: testDevice, progress: { _, _ in }); XCTFail() } catch { }
+        let snapshot = try await library.load(); let record = try XCTUnwrap(snapshot.projects.first?.lastInstallation)
+        XCTAssertEqual(record.artifactSHA256, "abc123"); XCTAssertEqual(record.embeddedProfileExpiry, Date(timeIntervalSince1970: 2_000_000_000))
+        XCTAssertEqual(snapshot.lastOperation?.stage, .failed); XCTAssertEqual(snapshot.lastOperation?.message, "The app installed but could not be opened.")
+        XCTAssertNotNil(snapshot.lastOperation?.failureLogPath)
+        let recovery = await coordinator.recovery(for: request.operationID)
+        XCTAssertNil(recovery)
+    }
+
+    func testInventoryFailureAfterInstallRecordsProvenance() async throws {
+        let oldExpiry = Date(timeIntervalSince1970: 1_000_000_000)
+        let (coordinator, devices, request, library) = try setup(builder: FakeBuilder(fail: false, hold: false), previousExpiry: oldExpiry)
+        await devices.configure(queries: [[]], failing: [1])
+        do { _ = try await coordinator.run(request, device: testDevice, progress: { _, _ in }); XCTFail() } catch { }
+        let snapshot = try await library.load(); XCTAssertEqual(snapshot.projects.first?.lastInstallation?.artifactSHA256, "abc123")
+        XCTAssertEqual(snapshot.projects.first?.lastInstallation?.embeddedProfileExpiry, Date(timeIntervalSince1970: 2_000_000_000))
+        XCTAssertEqual(snapshot.lastOperation?.stage, .failed)
+    }
+
+    func testCancellationAfterInstallRecordsProvenanceDuringVerificationAndLaunch() async throws {
+        let oldExpiry = Date(timeIntervalSince1970: 1_000_000_000)
+        for duringLaunch in [false, true] {
+            let (coordinator, devices, request, library) = try setup(builder: FakeBuilder(fail: false, hold: false), previousExpiry: oldExpiry)
+            let gate = AsyncGate()
+            await devices.configure(queries: [[DeviceApp(bundleID: "example.app")]])
+            if duringLaunch { await devices.suspendLaunch(on: gate) } else { await devices.suspendQuery(1, on: gate) }
+            let task = Task { try await coordinator.run(request, device: testDevice, progress: { _, _ in }) }
+            let entered = await gate.waitUntilEntered()
+            XCTAssertTrue(entered)
+            await coordinator.cancel(operationID: request.operationID)
+            await gate.release()
+            do { _ = try await task.value; XCTFail() } catch is CancellationError { } catch { XCTFail("Unexpected error: \(error)") }
+            let snapshot = try await library.load()
+            XCTAssertEqual(snapshot.projects.first?.lastInstallation?.artifactSHA256, "abc123")
+            XCTAssertEqual(snapshot.projects.first?.lastInstallation?.embeddedProfileExpiry, Date(timeIntervalSince1970: 2_000_000_000))
+            XCTAssertEqual(snapshot.lastOperation?.stage, .cancelled)
+            XCTAssertEqual(snapshot.lastOperation?.message, "Operation cancelled after the app was installed.")
+        }
+    }
+
+    func testCancellationDuringVerificationKeepsPreviousRecordWhenAppIsAbsent() async throws {
+        let oldExpiry = Date(timeIntervalSince1970: 1_000_000_000)
+        let (coordinator, devices, request, library) = try setup(builder: FakeBuilder(fail: false, hold: false), previousExpiry: oldExpiry)
+        let gate = AsyncGate()
+        await devices.configure(queries: [[]])
+        await devices.suspendQuery(1, on: gate)
+        let task = Task { try await coordinator.run(request, device: testDevice, progress: { _, _ in }) }
+        let entered = await gate.waitUntilEntered()
+        XCTAssertTrue(entered)
+        await coordinator.cancel(operationID: request.operationID)
+        await gate.release()
+        do { _ = try await task.value; XCTFail("Expected cancellation") }
+        catch is CancellationError { }
+        catch { XCTFail("Unexpected error: \(error)") }
+        let snapshot = try await library.load()
+        XCTAssertEqual(snapshot.projects.first?.lastInstallation?.artifactSHA256, "old")
+        XCTAssertEqual(snapshot.projects.first?.lastInstallation?.embeddedProfileExpiry, oldExpiry)
+        XCTAssertEqual(snapshot.lastOperation?.stage, .cancelled)
+        XCTAssertEqual(snapshot.lastOperation?.message, "Operation cancelled; no later stage was started.")
+        let counts = await devices.counts()
+        XCTAssertEqual(counts.0, 1)
+        XCTAssertEqual(counts.1, 0)
+    }
+
+    func testInstallFailureIdentityMismatchAndCancellationBeforeInstallPreservePreviousRecord() async throws {
+        let oldExpiry = Date(timeIntervalSince1970: 1_000_000_000)
+        for mode in 0..<3 {
+            let (coordinator, devices, request, library) = try setup(builder: FakeBuilder(fail: false, hold: mode == 2), previousExpiry: oldExpiry, failInstall: mode == 0, mismatchIdentity: mode == 1)
+            if mode == 2 { await coordinator.cancel(operationID: request.operationID) }
+            do { _ = try await coordinator.run(request, device: testDevice, progress: { _, _ in }); XCTFail() } catch { }
+            let snapshot = try await library.load()
+            XCTAssertEqual(snapshot.projects.first?.lastInstallation?.artifactSHA256, "old")
+            XCTAssertEqual(snapshot.projects.first?.lastInstallation?.embeddedProfileExpiry, oldExpiry)
+            XCTAssertEqual(snapshot.lastOperation?.stage, mode == 2 ? .cancelled : .failed)
+            if mode == 2 {
+                XCTAssertEqual(snapshot.lastOperation?.message, "Operation cancelled; no later stage was started.")
+                let counts = await devices.counts()
+                XCTAssertEqual(counts.0, 0)
+            }
+        }
+    }
+
+    func testIdleTunnelAllowsConfirmedRemovalAndRetry() async throws {
+        let (coordinator, devices, request, _) = try setup(builder: FakeBuilder(fail: true, hold: false,
+            failureDetail: "Maximum number of apps for free development has been reached"))
+        let target = DeviceApp(bundleID: "com.example.fixture")
+        let other = DeviceApp(bundleID: "com.example.other")
+        let idle = DeviceSelection(id: testDevice.id, name: testDevice.name, platform: "iOS", pairingState: "paired",
+            lastObservation: DeviceObservation(observedAt: .now, connectionState: .disconnected, transport: "USB", isLocked: false))
+        await devices.configure(queries: [[target, other], [target, other], [other]])
+        await devices.configureDiscoveries([[testDevice], [idle]])
+        do { _ = try await coordinator.run(request, operationKind: .renewAndInstall, device: testDevice) { _, _ in }; XCTFail() } catch { }
+        _ = try await coordinator.confirmRemoval(operationID: request.operationID, currentDeviceID: idle.id,
+            bundleID: target.bundleID, confirmed: true)
+        let events = await devices.recordedEvents()
+        XCTAssertEqual(events.filter { $0.hasPrefix("remove:") }, ["remove:\(testDevice.id):\(target.bundleID)"])
+        let retryAvailable = await coordinator.retryIsAvailable(for: request.operationID)
+        XCTAssertTrue(retryAvailable)
+    }
+
+    func testUnavailableOrUnobservedDeviceIsRefusedBeforeAnyDeviceChange() async throws {
+        let unavailable = DeviceSelection(id: testDevice.id, name: "Fixture", platform: "iOS", pairingState: "paired",
+            lastObservation: DeviceObservation(observedAt: .now, connectionState: .unavailable, transport: "USB", isLocked: false))
+        let unobserved = DeviceSelection(id: testDevice.id, name: "Fixture", platform: "iOS", pairingState: "paired", lastObservation: nil)
+        for invalidDevice in [unavailable, unobserved] {
+            do {
+                let (coordinator, devices, request, _) = try setup(builder: FakeBuilder(fail: false, hold: false), previousExpiry: Date(timeIntervalSince1970: 2_000_000_000))
+                await devices.configureDiscoveries([[invalidDevice]])
+                do { _ = try await coordinator.run(request, device: invalidDevice, progress: { _, _ in }); XCTFail("Expected unavailable device") }
+                catch let error as OperationError { if case .deviceUnavailable = error {} else { XCTFail("Unexpected error: \(error)") } }
+                catch { XCTFail("Unexpected error: \(error)") }
+                let counts = await devices.counts()
+                XCTAssertEqual(counts.0, 0); XCTAssertEqual(counts.1, 0)
+            }
+            do {
+                let (coordinator, devices, _, library) = try setup(builder: FakeBuilder(fail: false, hold: false), previousExpiry: Date(timeIntervalSince1970: 2_000_000_000))
+                await devices.configureDiscoveries([[invalidDevice]])
+                let loaded = try await library.load()
+                let project = try XCTUnwrap(loaded.projects.first)
+                do { try await coordinator.open(project: project, operationID: UUID(), device: invalidDevice) { _, _ in }; XCTFail("Expected unavailable device") }
+                catch let error as OperationError { if case .deviceUnavailable = error {} else { XCTFail("Unexpected error: \(error)") } }
+                catch { XCTFail("Unexpected error: \(error)") }
+                let counts = await devices.counts()
+                XCTAssertEqual(counts.0, 0); XCTAssertEqual(counts.1, 0)
+            }
+            do {
+                let (coordinator, devices, _, _) = try setup(builder: FakeBuilder(fail: false, hold: false), previousExpiry: Date(timeIntervalSince1970: 2_000_000_000))
+                await devices.configureDiscoveries([[invalidDevice]])
+                do { try await coordinator.openInstalledApp(bundleID: "example.app", operationID: UUID(), device: invalidDevice) { _, _ in }; XCTFail("Expected unavailable device") }
+                catch let error as OperationError { if case .deviceUnavailable = error {} else { XCTFail("Unexpected error: \(error)") } }
+                catch { XCTFail("Unexpected error: \(error)") }
+                let counts = await devices.counts()
+                XCTAssertEqual(counts.0, 0); XCTAssertEqual(counts.1, 0)
+            }
+        }
+    }
+
+    func testProjectRemovedDuringRunDoesNotRestoreItWhenLaunchFails() async throws {
+        let (coordinator, devices, request, library) = try setup(builder: FakeBuilder(fail: false, hold: false))
+        let gate = AsyncGate()
+        await devices.configure(queries: [[DeviceApp(bundleID: "example.app")]])
+        await devices.suspendQuery(1, on: gate)
+        await devices.configureLaunchCommandFailure(DeviceServiceCommandFailure(diagnostic: "locked", output: nil, summary: .unavailable, category: .launch))
+        let task = Task { try await coordinator.run(request, device: testDevice, progress: { _, _ in }) }
+        let entered = await gate.waitUntilEntered()
+        XCTAssertTrue(entered)
+        _ = try await library.update { $0.projects.removeAll() }
+        await gate.release()
+        do { _ = try await task.value; XCTFail("Expected launch failure") } catch { }
+        let snapshot = try await library.load()
+        XCTAssertEqual(snapshot.lastOperation?.stage, .failed)
+        XCTAssertEqual(snapshot.lastOperation?.operationID, request.operationID)
+        XCTAssertTrue(snapshot.projects.isEmpty)
     }
 
     func testSuccessfulInstallSavesProvenanceAndUnchangedExpiryMessage() async throws {
@@ -917,11 +1211,11 @@ final class BuildCoordinatorTests: XCTestCase {
 
         let changed = DeviceSelection(id: "alternate", name: "Other", platform: "iOS", pairingState: "paired",
             lastObservation: DeviceObservation(observedAt: Date(), connectionState: .connected, transport: "USB", isLocked: false))
-        let disconnected = DeviceSelection(id: testDevice.id, name: "Fixture", platform: "iOS", pairingState: "paired",
-            lastObservation: DeviceObservation(observedAt: Date(), connectionState: .disconnected, transport: "USB", isLocked: false))
+        let unavailable = DeviceSelection(id: testDevice.id, name: "Fixture", platform: "iOS", pairingState: "paired",
+            lastObservation: DeviceObservation(observedAt: Date(), connectionState: .unavailable, transport: "USB", isLocked: false))
         let locked = DeviceSelection(id: testDevice.id, name: "Fixture", platform: "iOS", pairingState: "paired",
             lastObservation: DeviceObservation(observedAt: Date(), connectionState: .connected, transport: "USB", isLocked: true))
-        for invalidDevice in [changed, disconnected, locked] {
+        for invalidDevice in [changed, unavailable, locked] {
             let (coordinator, devices, request, _) = try setup(builder: FakeBuilder(fail: true, hold: false,
                 failureDetail: "Maximum number of apps for free development has been reached"))
             await devices.configure(queries: [[DeviceApp(bundleID: "com.example.fixture")]])

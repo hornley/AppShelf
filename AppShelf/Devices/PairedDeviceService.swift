@@ -33,7 +33,12 @@ struct PairedDeviceService: DeviceService {
                 throw DeviceServiceError.invalidResponse("A device record is missing its identifier, name, platform, pairing state, or connection state.")
             }
             guard platform.caseInsensitiveCompare("iOS") == .orderedSame, pairing == "paired" else { return nil }
-            let state: DeviceConnectionState = tunnelState == "connected" ? .connected : .disconnected
+            let state: DeviceConnectionState
+            switch tunnelState.lowercased() {
+            case "connected": state = .connected
+            case "unavailable": state = .unavailable
+            default: state = .disconnected
+            }
             let lockValue = Self.string(properties["lockState"]) ?? Self.string(device["lockState"])
             let isLocked: Bool? = lockValue.flatMap {
                 if $0.caseInsensitiveCompare("locked") == .orderedSame { return true }

@@ -193,18 +193,20 @@ final class InstalledAppsViewTests: XCTestCase {
     }
 
     @MainActor
-    func testDisconnectedDeviceLabelsInventoryAndConnectionObservationsSeparately() {
+    func testUnavailableDeviceLabelsInventoryAndConnectionObservationsSeparately() {
         let observedAt = Date(timeIntervalSince1970: 1_000)
         let observation = InstalledAppsObservation(deviceID: selectedDeviceID, apps: [app], observedAt: observedAt,
                                                    freshness: .current, refreshFailed: false)
         let device = DeviceSelection(id: selectedDeviceID, name: "Fixture iPhone", platform: "iOS", pairingState: "paired",
-                                     lastObservation: DeviceObservation(observedAt: observedAt, connectionState: .disconnected,
+                                     lastObservation: DeviceObservation(observedAt: observedAt, connectionState: .unavailable,
                                                                         transport: "usb"))
 
         XCTAssertEqual(InstalledAppsView.inventoryLabel(observation, device: device, now: observedAt),
-                       "Current inventory · connection last observed disconnected")
+                       "Current inventory · connection last observed unavailable")
         XCTAssertEqual(InstalledAppsView.inventoryLabel(observation, device: device, now: observedAt.addingTimeInterval(120)),
-                       "Last observed · stale · connection last observed disconnected")
+                       "Last observed · stale · connection last observed unavailable")
+        let idle = DeviceSelection(id: selectedDeviceID, name: "Fixture iPhone", platform: "iOS", pairingState: "paired", lastObservation: DeviceObservation(observedAt: observedAt, connectionState: .disconnected, transport: "usb"))
+        XCTAssertEqual(InstalledAppsView.inventoryLabel(observation, device: idle, now: observedAt), "Current")
     }
 
     @MainActor

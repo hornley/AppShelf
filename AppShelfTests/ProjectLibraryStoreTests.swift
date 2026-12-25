@@ -432,6 +432,44 @@ final class ProjectLibraryStoreTests: XCTestCase {
         XCTAssertEqual(cached?.schemes.first?.bundleIdentifier, "com.example.latest")
     }
 
+    func testOlderLoadResponseCannotReplaceNewerMutation() async throws {
+        let project = TrustedProject(name: "Fixture", kind: .xcodeProject,
+            bookmark: ProjectBookmark(data: Data([1]), displayPath: "/tmp/Fixture.xcodeproj", isStale: false),
+            buildSettings: ProjectBuildSettings(scheme: "App", configuration: "Debug"))
+        let store = SecondLoadResponseGateStore(snapshot: LibrarySnapshot(projects: [project]))
+        let model = await MainActor.run { ProjectLibraryViewModel(store: store, inspector: StaticProjectInspector()) }
+        await model.load()
+        let load = Task { await model.load() }
+        await store.waitForSecondLoad()
+        await model.remove(project)
+        await store.releaseSecondLoad()
+        await load.value
+        let projects = await MainActor.run { model.projects }
+        XCTAssertTrue(projects.isEmpty)
+    }
+
+    func testOlderMutationResponseCannotReplaceNewerLoad() async throws {
+        let project = TrustedProject(name: "Fixture", kind: .xcodeProject,
+            bookmark: ProjectBookmark(data: Data([1]), displayPath: "/tmp/Fixture.xcodeproj", isStale: false),
+            buildSettings: ProjectBuildSettings(scheme: "App", configuration: "Debug"))
+        let store = FirstUpdateResponseGateStore(snapshot: LibrarySnapshot(projects: [project]))
+        let model = await MainActor.run { ProjectLibraryViewModel(store: store, inspector: StaticProjectInspector()) }
+        await model.load()
+        let mutation = Task { await model.setSelectedDevice(nil) }
+        await store.waitForFirstUpdate()
+        let date = Date(timeIntervalSince1970: 1_000_000_000)
+        let provenance = InstallationProvenance(deviceID: "device", bundleID: "example.app", artifactSHA256: "new",
+            embeddedProfileExpiry: date, installedAt: date, lastObservedAt: date)
+        _ = try await store.update { $0.projects[0].lastInstallation = provenance }
+        await model.load()
+        let before = await MainActor.run { model.projects.first?.lastInstallation?.artifactSHA256 }
+        XCTAssertEqual(before, "new")
+        await store.releaseFirstUpdate()
+        await mutation.value
+        let after = await MainActor.run { model.projects.first?.lastInstallation?.artifactSHA256 }
+        XCTAssertEqual(after, "new")
+    }
+
     func testOlderMutationResponseCannotReplaceNewerLocateState() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let originalURL = directory.appendingPathComponent("Original.xcodeproj", isDirectory: true)
@@ -1117,6 +1155,39 @@ private actor GatedMultiLocateInspector: ProjectInspector {
     func releaseInspection(at url: URL) {
         continuations.removeValue(forKey: url.lastPathComponent)?.resume()
     }
+}
+
+private actor SecondLoadResponseGateStore: LibraryStore {
+    private var snapshot: LibrarySnapshot
+    private var loadCount = 0
+    private var continuation: CheckedContinuation<Void, Never>?
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    init(snapshot: LibrarySnapshot) { self.snapshot = snapshot }
+
+    func load() async throws -> LibrarySnapshot {
+        loadCount += 1
+        let captured = snapshot
+        if loadCount == 2 {
+            await withCheckedContinuation { continuation in
+                self.continuation = continuation
+                waiters.forEach { $0.resume() }
+                waiters.removeAll()
+            }
+        }
+        return captured
+    }
+
+    func save(_ snapshot: LibrarySnapshot) async throws { self.snapshot = snapshot }
+    func update(_ mutation: @Sendable (inout LibrarySnapshot) throws -> Void) async throws -> LibrarySnapshot {
+        try mutation(&snapshot)
+        return snapshot
+    }
+    func waitForSecondLoad() async {
+        guard continuation == nil else { return }
+        await withCheckedContinuation { waiters.append($0) }
+    }
+    func releaseSecondLoad() { continuation?.resume(); continuation = nil }
 }
 
 private actor FirstUpdateResponseGateStore: LibraryStore {

@@ -30,9 +30,9 @@ struct DevicePickerView: View {
 
             if let device = viewModel.selectedDevice {
                 HStack(spacing: 8) {
-                    Image(systemName: device.lastObservation?.connectionState == .connected ? "iphone.gen3" : "iphone.gen3.slash")
+                    Image(systemName: device.lastObservation?.connectionState.allowsDeviceOperations == true ? "iphone.gen3" : "iphone.gen3.slash")
                         .accessibilityHidden(true)
-                        .foregroundStyle(device.lastObservation?.connectionState == .connected ? Color.primary : Color.secondary)
+                        .foregroundStyle(device.lastObservation?.connectionState.allowsDeviceOperations == true ? Color.primary : Color.secondary)
                     Text(device.name)
                     if let transportSymbol = transportSymbol(for: device.lastObservation?.transport) {
                         Image(systemName: transportSymbol)
@@ -90,8 +90,9 @@ struct DevicePickerView: View {
     private func connectionAccessibilityLabel(for state: DeviceConnectionState?) -> String {
         switch state {
         case .connected: "Last observed connected"
-        case .disconnected: "Last observed disconnected"
-        case .unavailable, nil: "Connection status unavailable"
+        case .disconnected: "Last observed paired, not connected"
+        case .unavailable: "Last observed unavailable"
+        case nil: "Connection status unavailable"
         }
     }
 }
