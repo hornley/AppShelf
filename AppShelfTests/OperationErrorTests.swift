@@ -19,7 +19,7 @@ final class OperationErrorTests: XCTestCase {
             XCTAssertFalse(failure.localizedDescription.contains("synthetic"))
         }
         XCTAssertTrue(OperationError.xcodeUnavailable.nextStep.contains("xcode-select"))
-        XCTAssertTrue(OperationError.deviceUnavailable.nextStep.contains("Reconnect"))
+        XCTAssertTrue(OperationError.deviceUnavailable.nextStep.contains("reconnect"))
     }
 
     func testOnlyExplicitAppleFreeAccountAppLimitEnablesBuildOrRenewRecovery() {

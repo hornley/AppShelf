@@ -90,7 +90,7 @@ struct DevicePickerView: View {
     private func connectionAccessibilityLabel(for state: DeviceConnectionState?) -> String {
         switch state {
         case .connected: "Last observed connected"
-        case .disconnected: "Last observed available"
+        case .disconnected: "Last observed paired, not connected"
         case .unavailable: "Last observed unavailable"
         case nil: "Connection status unavailable"
         }

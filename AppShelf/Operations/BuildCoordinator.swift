@@ -228,7 +228,14 @@ actor BuildCoordinator: BuildInstalling {
             let hasSecurityScope = resolved.url.startAccessingSecurityScopedResource()
             defer { if hasSecurityScope { resolved.url.stopAccessingSecurityScopedResource() } }
             try checkCancelled(request.operationID)
-            try await checkDevice(device.id)
+            let connectionState = try await checkDevice(device.id)
+            try checkCancelled(request.operationID)
+            if connectionState == .disconnected {
+                await progress(.validating, "Connecting to the selected iPhone…")
+                do { _ = try await deviceService.listApps(deviceID: device.id) }
+                catch let failure as DeviceServiceCommandFailure { throw failure.asOperationError(category: .deviceUnavailable) }
+                catch { throw OperationError.deviceUnavailable }
+            }
             try checkCancelled(request.operationID)
             stage = .building; await progress(stage, "Building \(project.name)…")
             try checkCancelled(request.operationID)
@@ -530,12 +537,14 @@ actor BuildCoordinator: BuildInstalling {
     private func checkCancelled(_ id: UUID) throws { if isCancelled(id) { throw CancellationError() } }
     private func isCancelled(_ id: UUID) -> Bool { cancelled.contains(id) || Task.isCancelled }
 
-    private func checkDevice(_ id: String) async throws {
+    @discardableResult
+    private func checkDevice(_ id: String) async throws -> DeviceConnectionState {
         let devices: [DeviceSelection]
         do { devices = try await deviceService.discoverPairedDevices() }
         catch let failure as DeviceServiceCommandFailure { throw failure.asOperationError(category: .deviceUnavailable) }
         guard let current = devices.first(where: { $0.id == id }), current.pairingState == "paired",
-              current.lastObservation?.connectionState.allowsDeviceOperations == true else { throw OperationError.deviceUnavailable }
+              let state = current.lastObservation?.connectionState, state.allowsDeviceOperations else { throw OperationError.deviceUnavailable }
+        return state
     }
 
     private func cancelledMessage(hasInstalledProvenance: Bool) -> String {
